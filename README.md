@@ -9,7 +9,10 @@ viewport. The heavy solving runs in a separate Python process powered by
 [PyTopo3D](https://github.com/jihoonkim888/PyTopo3D), so Rhino never
 freezes, even mid-optimization.
 
-![Diatom result](assets/hero.png)
+![Diatom optimizing a bridge — material converging on a load-bearing arch](assets/hero.gif)
+
+*The quickstart example: a loaded block (blue = load, red = supports)
+optimized into an arch bridge over 30 iterations.*
 
 ## What you need
 
