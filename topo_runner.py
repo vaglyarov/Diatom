@@ -1,0 +1,1026 @@
+"""
+topo_runner.py - PyTopo3D runner for Grasshopper integration
+Lives in the Diatom project folder, next to the pytopo3d/ package.
+
+Usage:
+    python topo_runner.py path/to/config.json
+
+The config.json is written by the Grasshopper script.
+Results are saved back to the same folder as the config.
+
+Config schema v2 (per-region forces): a "loads" list replaces the single
+load_mesh + force_direction/force_magnitude pair. Each region carries its
+own STL and force vector (|vector| = magnitude):
+
+    "loads": [
+        {"mesh": "load_mesh_0.stl", "force": [0.0, 0.0, -5.0]},
+        {"mesh": "load_mesh_1.stl", "force": [1.0, 0.0, 0.0]}
+    ]
+
+v1 configs (load_mesh + force_direction/force_magnitude) still work.
+"""
+
+import base64
+import sys
+import json
+import os
+import time
+import logging
+import numpy as np
+import trimesh
+from trimesh.proximity import closest_point
+import scipy.ndimage as ndimage
+
+# NOTE: matplotlib and imageio are imported lazily inside the visualization
+# functions - they cost ~1s of startup that the fast --preview mode skips.
+
+
+def _plt():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    return plt
+
+# ── logging ────────────────────────────────────────────────────────────────
+# Log file is written next to the config file (set up in main())
+# For now set up a basic console logger; file handler added in main()
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(asctime)s] %(levelname)-8s - %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("topo_runner")
+
+
+# ── mesh → voxel helpers ───────────────────────────────────────────────────
+
+def voxelize_volume(mesh_path, centers):
+    """Return boolean mask: True for element centers inside the mesh volume."""
+    mesh = trimesh.load(mesh_path, force="mesh")
+    if not mesh.is_watertight:
+        mesh.fill_holes()
+    return mesh.contains(centers)
+
+
+def voxelize_surface(mesh_path, centers, element_size):
+    """Return boolean mask: True for element centers within element_size of surface."""
+    mesh = trimesh.load(mesh_path, force="mesh")
+    _, dist, _ = closest_point(mesh, centers)
+    return dist <= element_size * 1.2
+
+
+def get_element_centers(nelx, nely, nelz, bounds_min, bounds_max):
+    """
+    Generate element center coordinates in world space.
+    Returns array of shape (nely*nelx*nelz, 3) and element size.
+    """
+    ex = (bounds_max[0] - bounds_min[0]) / nelx
+    ey = (bounds_max[1] - bounds_min[1]) / nely
+    ez = (bounds_max[2] - bounds_min[2]) / nelz
+    element_size = min(ex, ey, ez)
+
+    xs = bounds_min[0] + (np.arange(nelx) + 0.5) * ex
+    ys = bounds_min[1] + (np.arange(nely) + 0.5) * ey
+    zs = bounds_min[2] + (np.arange(nelz) + 0.5) * ez
+
+    # PyTopo3D internal shape: (nely, nelx, nelz)
+    #   axis-0 = nely -> world Y
+    #   axis-1 = nelx -> world X
+    #   axis-2 = nelz -> world Z
+    # meshgrid(ys, xs, zs, indexing="ij") gives shapes (nely, nelx, nelz)
+    # Fortran ravel: axis-0 (Y) varies fastest - matches PyTopo3D convention
+    YY, XX, ZZ = np.meshgrid(ys, xs, zs, indexing="ij")
+    centers = np.column_stack([
+        XX.ravel(order="F"),   # world X
+        YY.ravel(order="F"),   # world Y
+        ZZ.ravel(order="F"),   # world Z
+    ])
+    steps = np.array([ex, ey, ez])
+    return centers, element_size, (np.array(bounds_min), np.array(bounds_max), steps)
+
+
+# ── force field builder ────────────────────────────────────────────────────
+
+def build_force_field(load_mask, force_dir, force_mag):
+    """
+    Build the (nely, nelx, nelz, 3) per-element force field expected by
+    top3d(force_field=...). The total force (magnitude force_mag, direction
+    force_dir) is distributed evenly over all elements in load_mask; the
+    library then spreads each element's share over its 8 corner nodes.
+    """
+    force_dir = np.array(force_dir, dtype=float)
+    norm = np.linalg.norm(force_dir)
+    if norm > 1e-12:
+        force_dir = force_dir / norm
+
+    n_load = int(load_mask.sum())
+    if n_load == 0:
+        log.warning("No load elements found - check your load mesh.")
+        return None
+
+    force_field = np.zeros(load_mask.shape + (3,))
+    force_field[load_mask] = force_dir * force_mag / n_load
+    log.info(f"Load applied to {n_load} elements, "
+             f"direction {force_dir.round(3)}, magnitude {force_mag}")
+    return force_field
+
+
+def build_force_field_multi(load_specs, centers, elem_size, grid_shape):
+    """
+    Build a (nely, nelx, nelz, 3) force field from per-region load specs.
+
+    load_specs: list of (mesh_path, force_vector) tuples. Each region's
+    TOTAL force equals its vector (|vector| = magnitude), distributed
+    evenly over the region's elements. Overlapping regions superpose.
+
+    Returns (force_field, combined_load_mask); force_field is None when
+    no region produced any load. Raises RuntimeError when a region
+    voxelizes to zero elements (geometry smaller than one grid cell).
+    """
+    force_field = np.zeros(grid_shape + (3,))
+    combined = np.zeros(grid_shape, dtype=bool)
+
+    for i, (path, vec) in enumerate(load_specs):
+        v = np.asarray(vec, dtype=float)
+        mag = float(np.linalg.norm(v))
+        if mag <= 1e-12:
+            log.warning(f"Load region {i} ('{os.path.basename(path)}') has a "
+                        "zero-length force vector - skipped.")
+            continue
+        mask = voxelize_surface(path, centers, elem_size)
+        mask = mask.reshape(grid_shape, order="F")
+        n = int(mask.sum())
+        if n == 0:
+            raise RuntimeError(
+                f"Load region {i} ('{os.path.basename(path)}') voxelized to 0 "
+                "elements - the region is smaller than one grid cell. "
+                "Increase the grid resolution or enlarge the load geometry."
+            )
+        if (mask & combined).any():
+            log.info(f"Load region {i} overlaps a previous region - forces sum.")
+        force_field[mask] += v / n
+        combined |= mask
+        log.info(f"Load region {i}: {n} elements, "
+                 f"direction {(v / mag).round(3)}, magnitude {mag:.4g}")
+
+    if not combined.any():
+        log.warning("No load elements found - check your load meshes.")
+        return None, combined
+    return force_field, combined
+
+
+# ── shared voxelization (run + preview) ────────────────────────────────────
+
+def build_masks(cfg, out_dir):
+    """
+    Voxelize the domain/void/solid/support meshes named in the config into
+    grid masks. Shared verbatim between the real run and the fast
+    --preview mode so the preview can never disagree with the solve.
+    """
+    nelx, nely, nelz = int(cfg["nelx"]), int(cfg["nely"]), int(cfg["nelz"])
+    bounds_min = np.array(cfg["bounds_min"])
+    bounds_max = np.array(cfg["bounds_max"])
+    grid_shape = (nely, nelx, nelz)
+
+    def mesh_path(key):
+        rel = cfg.get(key)
+        return os.path.join(out_dir, rel) if rel else None
+
+    log.info(f"Building {nelx}x{nely}x{nelz} grid...")
+    centers, elem_size, coord_info = get_element_centers(
+        nelx, nely, nelz, bounds_min, bounds_max
+    )
+
+    domain_file = mesh_path("domain_mesh")
+    if domain_file and os.path.exists(domain_file):
+        log.info("Voxelizing domain mesh...")
+        domain_inside = voxelize_volume(domain_file, centers)
+        domain_mask = domain_inside.reshape(grid_shape, order="F")
+        log.info(f"Domain: {domain_inside.sum()} / {len(centers)} elements active")
+    else:
+        log.info("No domain mesh - using full box.")
+        domain_mask = np.ones(grid_shape, dtype=bool)
+
+    void_mask = np.zeros(grid_shape, dtype=bool)
+    void_file = mesh_path("void_mesh")
+    if void_file and os.path.exists(void_file):
+        log.info("Voxelizing void mesh...")
+        void_inside = voxelize_volume(void_file, centers)
+        void_mask = void_inside.reshape(grid_shape, order="F")
+        log.info(f"Void: {void_inside.sum()} elements excluded")
+
+    # Elements forced to remain solid (density 1) - passed to
+    # top3d(solid_mask=...); they don't count toward the volume budget.
+    solid_mask = np.zeros(grid_shape, dtype=bool)
+    solid_file = mesh_path("solid_mesh")
+    if solid_file and os.path.exists(solid_file):
+        log.info("Voxelizing solid mesh...")
+        solid_inside = voxelize_volume(solid_file, centers)
+        solid_mask = solid_inside.reshape(grid_shape, order="F")
+        log.info(f"Solid: {solid_inside.sum()} elements forced solid")
+
+    # Passed straight to top3d(support_mask=...): all corner nodes of the
+    # marked elements are fully fixed. None means the library's default
+    # (left wall at x=0).
+    support_mask = None
+    support_file = mesh_path("support_mesh")
+    if support_file and os.path.exists(support_file):
+        log.info("Voxelizing support mesh...")
+        support_near = voxelize_surface(support_file, centers, elem_size)
+        support_mask = support_near.reshape(grid_shape, order="F")
+        log.info(f"Support: {int(support_mask.sum())} elements fixed")
+    else:
+        log.info("No support mesh - using default left wall.")
+
+    return {
+        "grid_shape": grid_shape,
+        "centers": centers,
+        "elem_size": elem_size,
+        "coord_info": coord_info,
+        "domain_mask": domain_mask,
+        "void_mask": void_mask,
+        "solid_mask": solid_mask,
+        "support_mask": support_mask,
+    }
+
+
+def load_specs_from_cfg(cfg, out_dir):
+    """The load regions of a config as (mesh_path, force_vector) tuples -
+    config v2 "loads" list, or the v1 single-mesh keys."""
+    if cfg.get("loads"):
+        return [(os.path.join(out_dir, spec["mesh"]), spec["force"])
+                for spec in cfg["loads"]]
+    rel = cfg.get("load_mesh")
+    if rel:
+        d = np.asarray(cfg.get("force_direction", [0, -1, 0]), dtype=float)
+        norm = np.linalg.norm(d)
+        if norm > 1e-12:
+            d = d / norm
+        return [(os.path.join(out_dir, rel),
+                 list(d * float(cfg.get("force_magnitude", 1.0))))]
+    return []
+
+
+def voxelize_load_regions(load_specs, centers, elem_size, grid_shape):
+    """Voxelize each load region into its own mask (no error policy -
+    the run treats zero-cell regions as fatal, the preview as a warning)."""
+    regions = []
+    for i, (path, vec) in enumerate(load_specs):
+        mask = voxelize_surface(path, centers, elem_size)
+        mask = mask.reshape(grid_shape, order="F")
+        regions.append({
+            "index": i,
+            "path": path,
+            "force": [float(c) for c in vec],
+            "mask": mask,
+            "n": int(mask.sum()),
+        })
+    return regions
+
+
+# ── preview mode ────────────────────────────────────────────────────────────
+
+def _b64_centers(centers, mask, cap):
+    """World-space centers of masked cells as base64 float32 xyz triples,
+    strided down to at most `cap` points. Returns (b64, included, stride)."""
+    idx = np.flatnonzero(mask.ravel(order="F"))
+    if len(idx) == 0:
+        return "", 0, 1
+    stride = max(1, int(np.ceil(len(idx) / float(cap))))
+    sel = idx[::stride]
+    data = centers[sel].astype("<f4").tobytes()
+    return base64.b64encode(data).decode("ascii"), len(sel), stride
+
+
+def preview(cfg, out_dir):
+    """
+    Fast voxelization pass: same masks as a real run, but no FEA and no
+    optimizer import. Writes preview_report.json with cell counts, setup
+    warnings, and voxel centers for Grasshopper to draw markers from.
+    """
+    t0 = time.time()
+    masks = build_masks(cfg, out_dir)
+    grid_shape = masks["grid_shape"]
+    centers = masks["centers"]
+    steps = masks["coord_info"][2]
+
+    domain = masks["domain_mask"]
+    void = masks["void_mask"]
+    solid = masks["solid_mask"]
+    support = masks["support_mask"]
+    active = domain & ~void
+
+    warnings = []
+    nele = int(np.prod(grid_shape))
+    n_active = int(active.sum())
+    n_solid = int(solid.sum())
+    if n_active == 0:
+        warnings.append("the domain voxelizes to 0 cells - is the domain "
+                        "mesh closed? Decrease voxel_size?")
+    if cfg.get("void_mesh") and int(void.sum()) == 0:
+        warnings.append("void regions voxelize to 0 cells - smaller than "
+                        "one grid cell?")
+    if cfg.get("solid_mesh") and n_solid == 0:
+        warnings.append("solid regions voxelize to 0 cells - smaller than "
+                        "one grid cell?")
+
+    # volume budget, mirroring top3d: solid cells are always material and
+    # excluded from the designable region; volfrac applies to the rest
+    volfrac = float(cfg.get("volfrac", 0.3))
+    design_cells = int((active & ~solid).sum())
+    material_cells = volfrac * design_cells + n_solid
+
+    counts = {
+        "total": nele,
+        "domain": int(domain.sum()),
+        "void": int(void.sum()),
+        "active": n_active,
+        "solid": n_solid,
+        "design": design_cells,
+    }
+
+    # supports
+    if support is None:
+        counts["support"] = 0
+        counts["support_in_domain"] = 0
+        warnings.append("no support mesh - the solver would fall back to "
+                        "fixing the whole x-min wall")
+        support_marker = {"b64": "", "count": 0, "stride": 1}
+    else:
+        n_sup = int(support.sum())
+        n_sup_in = int((support & active).sum())
+        counts["support"] = n_sup
+        counts["support_in_domain"] = n_sup_in
+        if n_sup == 0:
+            warnings.append("support regions voxelize to 0 cells - enlarge "
+                            "them or decrease voxel_size")
+        elif n_sup_in == 0:
+            warnings.append("supports do not touch the design domain - the "
+                            "structure would be unanchored")
+        marker_mask = (support & active) if n_sup_in else support
+        b64, count, stride = _b64_centers(centers, marker_mask, cap=1500)
+        support_marker = {"b64": b64, "count": count, "stride": stride}
+
+    # loads
+    load_counts = []
+    load_markers = []
+    regions = voxelize_load_regions(
+        load_specs_from_cfg(cfg, out_dir), centers,
+        masks["elem_size"], grid_shape
+    )
+    if not regions:
+        warnings.append("no load regions - the solver would fall back to a "
+                        "default tip load")
+    for reg in regions:
+        n_in = int((reg["mask"] & active).sum())
+        load_counts.append({
+            "cells": reg["n"], "in_domain": n_in, "force": reg["force"],
+        })
+        if reg["n"] == 0:
+            warnings.append(
+                "load region %d voxelizes to 0 cells - the run would FAIL. "
+                "Does it touch the domain? (The grid only covers the domain "
+                "bounding box.)" % reg["index"])
+        elif n_in == 0:
+            warnings.append(
+                "load region %d does not touch the design domain - its "
+                "force would push on empty space" % reg["index"])
+        marker_mask = (reg["mask"] & active) if n_in else reg["mask"]
+        b64, count, stride = _b64_centers(centers, marker_mask, cap=400)
+        load_markers.append({
+            "b64": b64, "count": count, "stride": stride,
+            "force": reg["force"],
+        })
+    counts["loads"] = load_counts
+
+    domain_b64, domain_count, domain_stride = _b64_centers(
+        centers, active, cap=20000
+    )
+
+    report = {
+        "status": "ok",
+        "elapsed_seconds": round(time.time() - t0, 1),
+        "grid": [int(cfg["nelx"]), int(cfg["nely"]), int(cfg["nelz"])],
+        "cell_size": [float(s) for s in steps],
+        "voxel_size": cfg.get("voxel_size"),
+        "counts": counts,
+        "volume": {
+            "volfrac": volfrac,
+            "design_cells": design_cells,
+            "material_cells": int(round(material_cells)),
+        },
+        "warnings": warnings,
+        "markers": {
+            "support": support_marker,
+            "loads": load_markers,
+            "domain": {"b64": domain_b64, "count": domain_count,
+                       "stride": domain_stride},
+        },
+    }
+
+    # atomic write - Grasshopper polls for this file
+    report_path = os.path.join(out_dir, "preview_report.json")
+    tmp_path = report_path + ".tmp"
+    with open(tmp_path, "w") as f:
+        json.dump(report, f)
+    os.replace(tmp_path, report_path)
+    log.info(f"Preview report written: {report_path} "
+             f"({report['elapsed_seconds']}s, {len(warnings)} warning(s))")
+    print(f"PREVIEW DONE:{report_path}")
+
+
+# ── post-processing ────────────────────────────────────────────────────────
+
+def remove_islands(xPhys, threshold, keep_mask=None):
+    """
+    Zero out disconnected blobs of material ("islands") that are not part
+    of the largest connected component. Components overlapping keep_mask
+    (user-forced solid regions) are always kept, even if disconnected.
+    Connectivity is face-to-face (6-connected), matching what marching
+    cubes at threshold 0.5 treats as one body.
+    Returns (cleaned_field, n_removed_components).
+    """
+    solid = xPhys >= threshold
+    labels, n_comp = ndimage.label(solid)
+    if n_comp <= 1:
+        return xPhys, 0
+
+    counts = np.bincount(labels.ravel())
+    counts[0] = 0  # background
+    keep = {int(counts.argmax())}
+    if keep_mask is not None and keep_mask.any():
+        keep |= set(int(l) for l in np.unique(labels[keep_mask & solid]) if l != 0)
+
+    drop = solid & ~np.isin(labels, sorted(keep))
+    n_removed = n_comp - len(keep)
+    if n_removed > 0:
+        removed_voxels = int(drop.sum())
+        total_voxels = int(solid.sum())
+        log.info(f"Island removal: dropped {n_removed} disconnected "
+                 f"component(s), {removed_voxels} of {total_voxels} solid "
+                 f"voxels ({100.0 * removed_voxels / total_voxels:.1f}%)")
+        xPhys = xPhys.copy()
+        xPhys[drop] = 0.0
+    return xPhys, n_removed
+
+
+# ── visualization ──────────────────────────────────────────────────────────
+
+def save_slice_visualization(xPhys, out_path, title="Optimized Design"):
+    """Save XY, XZ, YZ mid-plane slice views to a PNG."""
+    plt = _plt()
+    nely, nelx, nelz = xPhys.shape
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+    fig.patch.set_facecolor("#0d0f12")
+
+    slices = [
+        (xPhys[:, :, nelz//2], "XY (top view, z=mid)", "x →", "y ↑"),
+        (xPhys[nely//2, :, :].T, "XZ (front view, y=mid)", "x →", "z ↑"),
+        (xPhys[:, nelx//2, :].T, "YZ (side view, x=mid)", "y →", "z ↑"),
+    ]
+
+    for ax, (data, label, xl, yl) in zip(axes, slices):
+        ax.imshow(data, cmap="Greens", vmin=0, vmax=1,
+                  origin="lower", interpolation="nearest")
+        ax.set_title(label, color="white", fontsize=10)
+        ax.set_xlabel(xl, color="#606880", fontsize=8)
+        ax.set_ylabel(yl, color="#606880", fontsize=8)
+        ax.tick_params(colors="#606880")
+        for spine in ax.spines.values():
+            spine.set_edgecolor("#252a35")
+        ax.set_facecolor("#151820")
+
+    fig.suptitle(title, color="#4af0a0", fontsize=13, y=1.01)
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=150, bbox_inches="tight",
+                facecolor="#0d0f12")
+    plt.close()
+    log.info(f"Slice visualization saved: {out_path}")
+
+
+def save_iteration_gif(history, out_path, nelz, fps=8):
+    """Save animated GIF of density evolution through iterations (slice views)."""
+    plt = _plt()
+    import imageio.v2 as imageio
+    frames = []
+    density_history = history["density_history"]
+    iter_history = history["iteration_history"]
+
+    for idx, xPhys in enumerate(density_history):
+        nely, nelx, nelz_ = xPhys.shape
+        zm = nelz_ // 2
+
+        fig, axes = plt.subplots(1, 3, figsize=(12, 3.5))
+        fig.patch.set_facecolor("#0d0f12")
+
+        slices = [
+            (xPhys[:, :, zm], "XY top"),
+            (xPhys[nely//2, :, :].T, "XZ front"),
+            (xPhys[:, nelx//2, :].T, "YZ side"),
+        ]
+        for ax, (data, label) in zip(axes, slices):
+            ax.imshow(data, cmap="Greens", vmin=0, vmax=1,
+                      origin="lower", interpolation="nearest")
+            ax.set_title(label, color="white", fontsize=9)
+            ax.set_facecolor("#151820")
+            ax.tick_params(colors="#606880")
+            for spine in ax.spines.values():
+                spine.set_edgecolor("#252a35")
+
+        iter_num = iter_history[idx]
+        fig.suptitle(f"Iteration {iter_num}", color="#4af0a0",
+                     fontsize=11, y=1.0)
+        plt.tight_layout()
+
+        # Render to numpy array - use buffer_rgba which works on all backends
+        fig.canvas.draw()
+        buf = np.asarray(fig.canvas.buffer_rgba())[:, :, :3].copy()
+        frames.append(buf)
+        plt.close()
+
+    if frames:
+        log.info(f"Saving GIF with {len(frames)} frames to {out_path}...")
+        imageio.mimsave(out_path, frames, fps=fps, loop=0)
+        log.info(f"Iteration GIF saved: {out_path} ({len(frames)} frames)")
+    else:
+        log.warning("No frames collected for GIF - history may be empty.")
+
+
+def save_isometric_gif(history, out_path, disp_thres=0.5, fps=8,
+                       loads_mask=None, support_mask=None, max_frames=60):
+    """
+    Save animated GIF of density evolution as isometric 3D voxel views,
+    reusing pytopo3d's create_frame (Poly3DCollection rendering). Loads
+    are overlaid in blue, supports in red. Rendering cost grows with the
+    number of solid voxels per frame, so history is strided down to at
+    most max_frames frames (the last frame is always included).
+    """
+    from pytopo3d.visualization.animation import create_frame
+    plt = _plt()
+    import imageio.v2 as imageio
+
+    density_history = history["density_history"]
+    iter_history = history["iteration_history"]
+    compliance_history = history["compliance_history"]
+    n = len(density_history)
+    if n == 0:
+        log.warning("No frames collected for GIF - history may be empty.")
+        return
+
+    step = max(1, int(np.ceil(n / max_frames)))
+    indices = list(range(0, n, step))
+    if indices[-1] != n - 1:
+        indices.append(n - 1)
+
+    loads_arr = (loads_mask.astype(float)
+                 if loads_mask is not None and loads_mask.any() else None)
+    constr_arr = (support_mask.astype(float)
+                  if support_mask is not None and support_mask.any() else None)
+
+    frames = []
+    t0 = time.time()
+    for idx in indices:
+        # Iteration 0 stores a placeholder compliance of 0.0 - hide it
+        compliance = compliance_history[idx] if iter_history[idx] > 0 else None
+        fig = create_frame(
+            density_history[idx],
+            loads_array=loads_arr,
+            constraints_array=constr_arr,
+            disp_thres=disp_thres,
+            iteration=iter_history[idx],
+            compliance=compliance,
+        )
+        fig.canvas.draw()
+        frames.append(np.asarray(fig.canvas.buffer_rgba())[:, :, :3].copy())
+        plt.close(fig)
+
+    log.info(f"Saving GIF with {len(frames)} frames to {out_path} "
+             f"(rendered in {time.time() - t0:.1f}s)...")
+    imageio.mimsave(out_path, frames, fps=fps, loop=0)
+    log.info(f"Iteration GIF saved: {out_path} ({len(frames)} frames)")
+
+
+def export_stl(xPhys, out_path, threshold=0.5, coord_info=None, quiet=False):
+    """
+    Export density field as STL using marching cubes.
+    coord_info: (bounds_min, bounds_max, steps) from get_element_centers.
+    When provided, vertices are mapped back to world coordinates so the
+    mesh lands at the correct position and scale in Rhino.
+    quiet=True skips the log chatter (used by the live-preview callback).
+    """
+    from skimage import measure
+    # xPhys shape: (nely, nelx, nelz)
+    # Zero-pad one voxel on every side: material touching the grid boundary
+    # would otherwise be left as an open surface by marching cubes.
+    padded = np.pad(xPhys, 1, mode="constant", constant_values=0.0)
+    # marching_cubes returns verts in array-index space:
+    #   col-0 = axis-0 index (Y), col-1 = axis-1 index (X), col-2 = axis-2 index (Z)
+    verts, faces, _, _ = measure.marching_cubes(padded, level=threshold)
+    if coord_info is not None:
+        bounds_min, bounds_max, steps = coord_info
+        # Padded index i is element index i-1; densities live at element
+        # centers bounds_min + (index + 0.5) * step, so world = (i - 0.5) * step.
+        world_x = bounds_min[0] + (verts[:, 1] - 0.5) * steps[0]
+        world_y = bounds_min[1] + (verts[:, 0] - 0.5) * steps[1]
+        world_z = bounds_min[2] + (verts[:, 2] - 0.5) * steps[2]
+        verts = np.column_stack([world_x, world_y, world_z])
+    mesh = trimesh.Trimesh(vertices=verts, faces=faces)
+    mesh.export(out_path)
+    if not quiet:
+        if not mesh.is_watertight:
+            log.warning("Exported mesh is not watertight "
+                        f"({len(mesh.faces)} faces) - check for degenerate geometry.")
+        log.info(f"STL exported: {out_path} "
+                 f"({len(mesh.faces)} faces, watertight={mesh.is_watertight})")
+
+
+# ── threshold explorer support ─────────────────────────────────────────────
+
+def save_density_json(xPhys, out_path, coord_info, threshold, drop_islands):
+    """
+    Write the (raw, pre-island-removal) density field in a form Grasshopper
+    can decode with the Python stdlib: base64 float32, flat in F-order,
+    plus the world-placement info. Powers the post-solve threshold slider.
+    """
+    bounds_min, _, steps = coord_info
+    payload = {
+        "spec": "diatom_density",
+        "shape": [int(s) for s in xPhys.shape],   # (nely, nelx, nelz)
+        "order": "F",
+        "bounds_min": [float(v) for v in bounds_min],
+        "steps": [float(v) for v in steps],
+        "threshold": float(threshold),            # iso used for the result STL
+        "remove_islands": bool(drop_islands),
+        "data": base64.b64encode(
+            xPhys.astype("<f4").ravel(order="F").tobytes()
+        ).decode("ascii"),
+    }
+    tmp = out_path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(payload, f)
+    os.replace(tmp, out_path)
+    log.info(f"Density JSON saved: {out_path}")
+
+
+def reexport(cfg, out_dir, threshold):
+    """
+    Re-run marching cubes on a finished run's density field at a new
+    threshold (islands re-removed at that threshold). Writes
+    reexport.stl + reexport_meta.json; no FEA, runs in seconds.
+    """
+    raw_path = os.path.join(out_dir, "optimized_design_raw.npy")
+    if not os.path.exists(raw_path):
+        raw_path = os.path.join(out_dir, "optimized_design.npy")
+    if not os.path.exists(raw_path):
+        raise RuntimeError("no saved density field in %s - run the "
+                           "optimization first" % out_dir)
+    xPhys = np.load(raw_path)
+
+    nelx, nely, nelz = int(cfg["nelx"]), int(cfg["nely"]), int(cfg["nelz"])
+    centers, _, coord_info = get_element_centers(
+        nelx, nely, nelz, np.array(cfg["bounds_min"]),
+        np.array(cfg["bounds_max"])
+    )
+    if xPhys.max() <= threshold:
+        raise RuntimeError(
+            "threshold %.3g is above the densest cell (%.3g) - nothing "
+            "would remain" % (threshold, float(xPhys.max())))
+
+    if bool(cfg.get("remove_islands", True)):
+        # forced-solid regions survive island removal, same as in the run
+        keep_mask = None
+        solid_rel = cfg.get("solid_mesh")
+        solid_file = os.path.join(out_dir, solid_rel) if solid_rel else None
+        if solid_file and os.path.exists(solid_file):
+            keep_mask = voxelize_volume(solid_file, centers).reshape(
+                xPhys.shape, order="F")
+        xPhys, _ = remove_islands(xPhys, threshold, keep_mask=keep_mask)
+
+    stl_path = os.path.join(out_dir, "reexport.stl")
+    export_stl(xPhys, stl_path, threshold=threshold, coord_info=coord_info)
+
+    meta = {"status": "done", "threshold": float(threshold), "stl": stl_path}
+    meta_path = os.path.join(out_dir, "reexport_meta.json")
+    tmp = meta_path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(meta, f)
+    os.replace(tmp, meta_path)
+    print(f"REEXPORT DONE:{stl_path}")
+
+
+# ── main ───────────────────────────────────────────────────────────────────
+
+def run(cfg, out_dir):
+    log.info(f"Config: {json.dumps(cfg, indent=2)}")
+
+    # ── pick the fastest available linear solver ──────────────────────
+    # Benchmarked 2026-07-06 on M2 Pro, real stiffness systems
+    # (40x20x20 → 52,920 dof / 60x30x30 → 172,980 dof), s per solve:
+    #   SciPy spsolve (direct)        40.4 / -      too slow
+    #   SciPy CG + Jacobi             0.76 / 3.34
+    #   PyTorch CPU CG float64        0.33 / 1.44   ← preferred when installed
+    #   PyTorch MPS CG float32        1.01 / 5.74   slower, and fp32 cannot
+    #     resolve the 1e9 stiffness range (Emin=1e-9) - residual stalls ~1e-4
+    #   PyPardiso                     not installable on Apple Silicon (needs
+    #     Intel MKL); on Windows/Intel the library auto-selects it - keep it
+    import pytopo3d.utils.solver as solver_mod
+    from scipy.sparse.linalg import cg, LinearOperator
+
+    def _scipy_cg_solver(A, b):
+        diag = A.diagonal().copy()
+        diag[diag == 0] = 1.0
+        M = LinearOperator(A.shape, matvec=lambda x: x / diag)
+        x, info = cg(A, b, M=M, atol=1e-8, maxiter=3000)
+        if info != 0:
+            log.warning(f"CG did not converge (info={info}), falling back to spsolve")
+            from scipy.sparse.linalg import spsolve
+            return spsolve(A, b)
+        return x
+
+    def _torch_cg_solver(A, b):
+        import torch
+        A_csr = A.tocsr()
+        K = torch.sparse_csr_tensor(
+            torch.from_numpy(A_csr.indptr.astype(np.int64)),
+            torch.from_numpy(A_csr.indices.astype(np.int64)),
+            torch.from_numpy(A_csr.data),
+            size=A_csr.shape,
+        )
+        bb = torch.from_numpy(np.asarray(b, dtype=np.float64).ravel())
+        diag_np = A_csr.diagonal().copy()
+        diag_np[diag_np == 0] = 1.0
+        diag = torch.from_numpy(diag_np)
+
+        # Jacobi-preconditioned CG, rel. tolerance 1e-8
+        tol2 = (1e-8 * torch.linalg.norm(bb)) ** 2
+        x = torch.zeros_like(bb)
+        r = bb.clone()
+        z = r / diag
+        p = z.clone()
+        rz = torch.dot(r, z)
+        for _ in range(3000):
+            Ap = torch.mv(K, p)
+            alpha = rz / torch.dot(p, Ap)
+            x += alpha * p
+            r -= alpha * Ap
+            if torch.dot(r, r) < tol2:
+                return x.numpy()
+            z = r / diag
+            rz_new = torch.dot(r, z)
+            p = z + (rz_new / rz) * p
+            rz = rz_new
+        log.warning("PyTorch CG did not converge in 3000 iterations - "
+                    "falling back to SciPy CG")
+        return _scipy_cg_solver(A, b)
+
+    try:
+        import torch  # noqa: F401 - probe availability
+        import warnings
+        warnings.filterwarnings("ignore", message="Sparse.*")  # CSR beta notices
+        solver_mod.solvers["cpu"]      = _torch_cg_solver
+        solver_mod.solvers["cpu_name"] = "PyTorch CPU CG + Jacobi (float64)"
+    except ImportError:
+        if "PyPardiso" not in solver_mod.solvers["cpu_name"]:
+            solver_mod.solvers["cpu"]      = _scipy_cg_solver
+            solver_mod.solvers["cpu_name"] = "SciPy CG + Jacobi (iterative)"
+    log.info(f"Solver: {solver_mod.solvers['cpu_name']}")
+
+    # Parameters
+    nelx      = int(cfg["nelx"])
+    nely      = int(cfg["nely"])
+    nelz      = int(cfg["nelz"])
+    volfrac   = float(cfg["volfrac"])
+    penal     = float(cfg.get("penal", 3.0))
+    rmin      = float(cfg.get("rmin", 1.5))
+    maxloop   = int(cfg.get("maxloop", 200))
+    tolx      = float(cfg.get("tolx", 0.01))
+    force_dir = cfg.get("force_direction", [0, -1, 0])
+    force_mag = float(cfg.get("force_magnitude", 1.0))
+    save_gif  = bool(cfg.get("save_gif", False))  # GIF is opt-in (Diatom GIF component)
+    gif_freq  = int(cfg.get("gif_frequency", 10))
+    gif_style = str(cfg.get("gif_style", "isometric")).lower()
+    gif_fps   = int(cfg.get("gif_fps", 8))
+    threshold = float(cfg.get("iso_threshold", 0.5))
+    drop_islands = bool(cfg.get("remove_islands", True))
+    # World-axis characters, e.g. "y" or "xz"; empty/None means no symmetry
+    symmetry  = "".join(c for c in str(cfg.get("symmetry", "") or "").lower()
+                        if c in "xyz")
+    bounds_min = np.array(cfg["bounds_min"])
+    bounds_max = np.array(cfg["bounds_max"])
+    grid_shape = (nely, nelx, nelz)
+
+    # Mesh file paths (written by Grasshopper, relative to config)
+    def mesh_path(key):
+        rel = cfg.get(key)
+        if rel:
+            return os.path.join(out_dir, rel)
+        return None
+
+    masks = build_masks(cfg, out_dir)
+    centers = masks["centers"]
+    elem_size = masks["elem_size"]
+    coord_info = masks["coord_info"]
+    obstacle_mask = ~masks["domain_mask"] | masks["void_mask"]
+    solid_mask = masks["solid_mask"]
+    support_mask_3d = masks["support_mask"]
+
+    # Grasshopper parses this line to convert the per-iteration Vol=
+    # fraction (mean density over DESIGN cells) into real material volume.
+    design_free = ~obstacle_mask if solid_mask is None else (~obstacle_mask & ~solid_mask)
+    n_forced_solid = 0 if solid_mask is None else int(solid_mask.sum())
+    log.info(f"Design cells: {int(design_free.sum())} (solid {n_forced_solid})")
+
+    # ── load mask & force field ──────────────────────────────────────
+    force_field = None
+    load_mask_3d = None
+    load_specs_cfg = cfg.get("loads")
+    if load_specs_cfg:
+        # Config v2: per-region load meshes, each with its own force vector
+        log.info(f"Voxelizing {len(load_specs_cfg)} load region(s)...")
+        specs = [(os.path.join(out_dir, spec["mesh"]), spec["force"])
+                 for spec in load_specs_cfg]
+        force_field, load_mask_3d = build_force_field_multi(
+            specs, centers, elem_size, grid_shape
+        )
+    else:
+        # Config v1: single joined load mesh + global direction/magnitude
+        load_file = mesh_path("load_mesh")
+        if load_file and os.path.exists(load_file):
+            log.info("Voxelizing load mesh...")
+            load_near = voxelize_surface(load_file, centers, elem_size)
+            load_mask_3d = load_near.reshape(grid_shape, order="F")
+            force_field = build_force_field(load_mask_3d, force_dir, force_mag)
+    if force_field is None:
+        log.info("No load mesh - using default tip load.")
+
+    # ── live preview callback ────────────────────────────────────────
+    # Every N iterations, write the current design as preview.stl (atomic
+    # tmp+rename so Grasshopper never reads a half-written file) plus a
+    # preview_meta.json iteration stamp that Grasshopper polls.
+    # Default OFF: the Grasshopper solver always writes this key
+    # explicitly (from a wired Diatom Live Preview component, or False
+    # when none is wired). Defaulting to False here means a hand-made
+    # config without the key never silently emits preview meshes.
+    live_preview = bool(cfg.get("live_preview", False))
+    preview_freq = max(1, int(cfg.get("preview_frequency", 10)))
+    pv_stl = os.path.join(out_dir, "preview.stl")
+    pv_meta = os.path.join(out_dir, "preview_meta.json")
+
+    def preview_cb(loop, x):
+        # Grasshopper parses this line: cells at/above the export
+        # threshold = the volume of the geometry this run would output
+        # right now. Unlike the optimizer's Vol= (constraint fraction,
+        # constant by design), this actually evolves iteration to
+        # iteration as the design crisps up.
+        log.info(f"Iter {loop:4d}: SolidCells={int((x >= threshold).sum())}")
+        if not live_preview or loop % preview_freq:
+            return
+        # early iterations may not cross the threshold yet - no surface
+        if x.max() <= threshold:
+            return
+        # tmp file keeps the .stl extension - trimesh picks the
+        # exporter from it
+        tmp = os.path.join(out_dir, "preview_tmp.stl")
+        export_stl(x, tmp, threshold=threshold,
+                   coord_info=coord_info, quiet=True)
+        os.replace(tmp, pv_stl)
+        with open(pv_meta + ".tmp", "w") as f:
+            json.dump({"iter": loop}, f)
+        os.replace(pv_meta + ".tmp", pv_meta)
+
+    # ── run optimizer ────────────────────────────────────────────────
+    if symmetry:
+        log.info(f"Symmetry constraint: mirror about {symmetry.upper()} mid-plane(s)")
+    log.info("Starting topology optimization...")
+    t0 = time.time()
+
+    from pytopo3d.core.optimizer import top3d
+
+    result = top3d(
+        nelx=nelx, nely=nely, nelz=nelz,
+        volfrac=volfrac, penal=penal, rmin=rmin,
+        disp_thres=threshold,
+        obstacle_mask=obstacle_mask,
+        force_field=force_field,
+        support_mask=support_mask_3d,
+        solid_mask=solid_mask if solid_mask.any() else None,
+        symmetry=symmetry or None,
+        maxloop=maxloop, tolx=tolx,
+        save_history=save_gif,
+        history_frequency=gif_freq,
+        iter_callback=preview_cb,
+    )
+
+    t1 = time.time()
+    log.info(f"Optimization complete in {t1-t0:.1f}s")
+
+    if save_gif:
+        xPhys, history = result
+    else:
+        xPhys = result
+
+    # ── post-process ─────────────────────────────────────────────────
+    xPhys_raw = xPhys  # pre-island-removal - other thresholds re-clean this
+    if drop_islands:
+        xPhys, _ = remove_islands(xPhys, threshold, keep_mask=solid_mask)
+
+    # ── save results ─────────────────────────────────────────────────
+    npy_path = os.path.join(out_dir, "optimized_design.npy")
+    np.save(npy_path, xPhys)
+    log.info(f"Density field saved: {npy_path}")
+    raw_path = os.path.join(out_dir, "optimized_design_raw.npy")
+    np.save(raw_path, xPhys_raw)
+
+    # compact copy for Grasshopper's threshold explorer (stdlib-decodable)
+    density_path = os.path.join(out_dir, "density_field.json")
+    save_density_json(xPhys_raw, density_path, coord_info, threshold,
+                      drop_islands)
+
+    stl_path = os.path.join(out_dir, "optimized_design.stl")
+    export_stl(xPhys, stl_path, threshold=threshold, coord_info=coord_info)
+
+    png_path = os.path.join(out_dir, "slices.png")
+    save_slice_visualization(xPhys, png_path)
+
+    if save_gif and history and history["density_history"]:
+        gif_path = os.path.join(out_dir, "iterations.gif")
+        if gif_style == "slices":
+            save_iteration_gif(history, gif_path, nelz, fps=gif_fps)
+        else:
+            save_isometric_gif(history, gif_path, disp_thres=threshold,
+                               fps=gif_fps, loads_mask=load_mask_3d,
+                               support_mask=support_mask_3d)
+
+    # Write a status file so Grasshopper knows we're done
+    status = {
+        "status": "done",
+        "stl": stl_path,
+        "png": png_path,
+        "gif": os.path.join(out_dir, "iterations.gif") if save_gif else None,
+        "npy": npy_path,
+        "density": density_path,
+        "run_time_seconds": round(t1 - t0, 1),
+    }
+    status_path = os.path.join(out_dir, "status.json")
+    with open(status_path, "w") as f:
+        json.dump(status, f, indent=2)
+    log.info(f"Status written: {status_path}")
+    print(f"DONE:{stl_path}")  # Grasshopper reads this line
+
+
+def main(config_path, preview_mode=False, reexport_threshold=None):
+    with open(config_path) as f:
+        cfg = json.load(f)
+
+    out_dir = os.path.dirname(os.path.abspath(config_path))
+    preview_mode = preview_mode or str(cfg.get("mode", "")) == "preview"
+
+    # ── add file handler so progress is visible via: tail -f topo_runner.log
+    log_path = os.path.join(out_dir, "topo_runner.log")
+    file_handler = logging.FileHandler(log_path, mode="w")
+    file_handler.setLevel(logging.INFO)
+    file_handler.setFormatter(logging.Formatter(
+        "[%(asctime)s] %(levelname)-8s - %(message)s", datefmt="%H:%M:%S"
+    ))
+    logging.getLogger().addHandler(file_handler)
+
+    log.info(f"Output directory: {out_dir}")
+    log.info(f"Log file: {log_path}  (tail -f to monitor progress)")
+
+    try:
+        if reexport_threshold is not None:
+            reexport(cfg, out_dir, float(reexport_threshold))
+        elif preview_mode:
+            preview(cfg, out_dir)
+        else:
+            run(cfg, out_dir)
+    except Exception as e:
+        # Surface the failure to Grasshopper via the file it polls for
+        if reexport_threshold is not None:
+            log.exception("Re-export failed")
+            name = "reexport_meta.json"
+        elif preview_mode:
+            log.exception("Preview failed")
+            name = "preview_report.json"
+        else:
+            log.exception("Run failed")
+            name = "status.json"
+        with open(os.path.join(out_dir, name), "w") as f:
+            json.dump({"status": "error", "error": str(e)}, f, indent=2)
+        raise
+
+
+if __name__ == "__main__":
+    flags = [a for a in sys.argv[1:] if a.startswith("--")]
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if not args:
+        print("Usage: python topo_runner.py [--preview] "
+              "[--reexport --threshold=0.4] path/to/config.json")
+        sys.exit(1)
+    rx_t = None
+    if "--reexport" in flags:
+        rx_t = 0.5
+        for fl in flags:
+            if fl.startswith("--threshold="):
+                rx_t = float(fl.split("=", 1)[1])
+    main(args[0], preview_mode="--preview" in flags, reexport_threshold=rx_t)

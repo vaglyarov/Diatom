@@ -1,0 +1,32 @@
+# Diatom solver environment — macOS (Apple Silicon tested; Intel untested)
+#
+# Create with:  conda env create -f environment-mac.yml
+# (install.sh does this for you, with per-group confirmation prompts.
+#  Keep the package groups here in sync with the lists in install.sh.)
+#
+# Notes:
+#  - torch powers the fast CPU conjugate-gradient solver (~10x faster than
+#    the SciPy fallback on Apple Silicon). PyTorch dropped Intel-Mac
+#    support after v2.2; on Intel Macs skip it and Diatom falls back to
+#    SciPy automatically.
+#  - imageio is only needed for the GIF-export component.
+#  - No pypardiso/cupy here: neither installs on Apple Silicon.
+name: pytopo3d
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  # scientific core
+  - numpy
+  - scipy
+  - scikit-image
+  - trimesh
+  - pillow
+  - matplotlib
+  - pandas
+  # gif export (optional at runtime)
+  - imageio
+  - pip
+  - pip:
+      # fast solver (optional at runtime; SciPy fallback exists)
+      - torch

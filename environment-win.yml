@@ -1,0 +1,32 @@
+# Diatom solver environment — Windows
+#
+# *** UNTESTED — Diatom has never been run on Windows hardware. ***
+# The solver code is cross-platform Python and the Grasshopper components
+# already know Windows conda paths, so this spec should work — but nobody
+# has verified it. Shipped as-is; fork the project to improve it.
+#
+# Create with:  conda env create -f environment-win.yml
+#
+# On Windows, pypardiso (Intel MKL PARDISO) is the fast solver upstream
+# PyTopo3D prefers — it replaces the torch solver used on Apple Silicon.
+# If pypardiso fails to install, remove it below; Diatom falls back to
+# the slower SciPy solver automatically.
+name: pytopo3d
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  # scientific core
+  - numpy
+  - scipy
+  - scikit-image
+  - trimesh
+  - pillow
+  - matplotlib
+  - pandas
+  # gif export (optional at runtime)
+  - imageio
+  - pip
+  - pip:
+      # fast direct solver on Windows (optional; SciPy fallback exists)
+      - pypardiso

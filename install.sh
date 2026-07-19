@@ -1,0 +1,248 @@
+#!/bin/bash
+# ────────────────────────────────────────────────────────────────────
+#  Diatom installer — macOS
+#
+#  This script is plain text: open it in any editor to read every step
+#  before running it. It never uses sudo and never touches anything
+#  outside the locations it prints and asks you to confirm.
+#
+#  What it does:
+#    1. Checks that this is a Mac (Apple Silicon is the tested target).
+#    2. Finds an existing conda installation, or — with your permission —
+#       installs Miniforge (a free, open-source Python manager, ~500 MB).
+#    3. Creates a Python environment named "pytopo3d" with the solver
+#       packages, asking you to confirm each package group (~1 GB total).
+#    4. Records where Diatom lives in ~/.diatom/config.json so the
+#       Grasshopper components find everything automatically.
+#    5. Runs a self-test and tells you what to open in Rhino.
+#
+#  Usage:  cd <the unzipped Diatom folder> && bash install.sh
+# ────────────────────────────────────────────────────────────────────
+set -u
+
+ENV_NAME="pytopo3d"
+# The folder this script lives in = the Diatom project folder.
+PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CONFIG_DIR="$HOME/.diatom"
+CONFIG_FILE="$CONFIG_DIR/config.json"
+MINIFORGE_URL="https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-MacOSX-arm64.sh"
+MINIFORGE_URL_INTEL="https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-MacOSX-x86_64.sh"
+
+bold()  { printf '\033[1m%s\033[0m\n' "$1"; }
+note()  { printf '   %s\n' "$1"; }
+fail()  { printf '\n❌ %s\n' "$1"; exit 1; }
+
+# Ask a yes/no question. Default is yes: plain Enter accepts.
+confirm() {
+    local prompt="$1"
+    printf '\n%s [Y/n] ' "$prompt"
+    read -r answer
+    case "$answer" in
+        [nN]*) return 1 ;;
+        *)     return 0 ;;
+    esac
+}
+
+# Ask a yes/no question where the safe default is NO.
+confirm_no() {
+    local prompt="$1"
+    printf '\n%s [y/N] ' "$prompt"
+    read -r answer
+    case "$answer" in
+        [yY]*) return 0 ;;
+        *)     return 1 ;;
+    esac
+}
+
+echo
+bold "──────────────────────────────────────────────"
+bold "  Diatom installer"
+bold "──────────────────────────────────────────────"
+note "Diatom folder: $PROJECT_DIR"
+note "Total download if starting from scratch: ~0.5 GB (~1.5 GB on disk)."
+note "You can read this script in any text editor — it is plain text."
+
+# ── 1. platform check ────────────────────────────────────────────────
+[ "$(uname -s)" = "Darwin" ] || fail "This installer is for macOS. On Windows, see install.ps1 (untested) and the README."
+
+ARCH="$(uname -m)"
+INTEL_MAC=false
+if [ "$ARCH" = "arm64" ]; then
+    note "Apple Silicon Mac detected — this is the tested platform. ✓"
+elif [ "$ARCH" = "x86_64" ]; then
+    INTEL_MAC=true
+    echo
+    bold "⚠️  Intel Mac detected."
+    note "Diatom has only been tested on Apple Silicon (M-chip) Macs."
+    note "It should work here, but the fast PyTorch solver is not"
+    note "available on Intel Macs, so solves will be noticeably slower."
+    confirm "Continue anyway?" || exit 0
+else
+    fail "Unrecognized architecture: $ARCH"
+fi
+
+[ -f "$PROJECT_DIR/topo_runner.py" ] || fail "topo_runner.py not found next to this script — run install.sh from inside the unzipped Diatom folder."
+
+# ── 2. find or install conda ─────────────────────────────────────────
+CONDA_BIN=""
+INSTALLED_MINIFORGE=false
+for base in "$HOME/miniforge3" "$HOME/miniconda3" "$HOME/anaconda3" \
+            "$HOME/mambaforge" "/opt/miniconda3" "/opt/anaconda3" \
+            "/opt/homebrew/Caskroom/miniforge/base" \
+            "/opt/homebrew/Caskroom/miniconda/base" \
+            "/usr/local/Caskroom/miniconda/base"; do
+    if [ -x "$base/bin/conda" ]; then
+        CONDA_BIN="$base/bin/conda"
+        break
+    fi
+done
+if [ -z "$CONDA_BIN" ] && command -v conda >/dev/null 2>&1; then
+    CONDA_BIN="$(command -v conda)"
+fi
+
+if [ -n "$CONDA_BIN" ]; then
+    echo
+    note "Found an existing conda installation: $CONDA_BIN ✓"
+else
+    echo
+    bold "Diatom needs a Python environment manager (conda)."
+    note "None was found, so the installer can download Miniforge —"
+    note "the free, open-source installer from the conda-forge project"
+    note "(~90 MB download, ~500 MB on disk)."
+    note "Default install location: $HOME/miniforge3"
+    printf '\nInstall Miniforge to the default location? [Y/n], or type a custom path: '
+    read -r answer
+    case "$answer" in
+        [nN])  fail "Cannot continue without conda. Install Miniforge or Miniconda yourself, then re-run install.sh." ;;
+        ""|[yY]*) MINIFORGE_DIR="$HOME/miniforge3" ;;
+        *)     MINIFORGE_DIR="${answer/#\~/$HOME}" ;;
+    esac
+    URL="$MINIFORGE_URL"; $INTEL_MAC && URL="$MINIFORGE_URL_INTEL"
+    note "Downloading Miniforge…"
+    curl -fL "$URL" -o /tmp/miniforge_installer.sh || fail "Miniforge download failed — check your internet connection."
+    bash /tmp/miniforge_installer.sh -b -p "$MINIFORGE_DIR" || fail "Miniforge installation failed."
+    rm -f /tmp/miniforge_installer.sh
+    CONDA_BIN="$MINIFORGE_DIR/bin/conda"
+    INSTALLED_MINIFORGE=true
+    note "Miniforge installed. ✓"
+fi
+
+# ── 3. create the solver environment, group by group ────────────────
+CONDA_ROOT="$(dirname "$(dirname "$CONDA_BIN")")"
+ENV_PYTHON="$CONDA_ROOT/envs/$ENV_NAME/bin/python"
+
+if [ -x "$ENV_PYTHON" ]; then
+    echo
+    note "A '$ENV_NAME' environment already exists."
+    if confirm_no "Delete it and reinstall from scratch?"; then
+        "$CONDA_BIN" env remove -n "$ENV_NAME" -y || fail "Could not remove the existing environment."
+    fi
+fi
+
+if [ ! -x "$ENV_PYTHON" ]; then
+    # Keep these package groups in sync with environment-mac.yml.
+    echo
+    bold "Diatom requires the scientific core to function:"
+    note "numpy, scipy, scikit-image, trimesh, pillow, matplotlib, pandas"
+    note "(~700 MB on disk, from the community conda-forge channel)"
+    confirm "Confirm to proceed with the installation." || fail "The scientific core is required — installation cancelled."
+    "$CONDA_BIN" create -n "$ENV_NAME" -c conda-forge -y python=3.11 \
+        numpy scipy scikit-image trimesh pillow matplotlib pandas \
+        || fail "Package installation failed. Re-run install.sh to try again."
+fi
+[ -x "$ENV_PYTHON" ] || fail "Environment creation did not produce a python at $ENV_PYTHON"
+
+# Check whether a package is present without loading it (loading torch's
+# native libraries can abort in a non-interactive shell).
+has_pkg() {
+    "$ENV_PYTHON" -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('$1') else 1)" >/dev/null 2>&1
+}
+
+TORCH_OK=false
+if has_pkg torch; then
+    TORCH_OK=true
+    note "PyTorch already installed. ✓"
+elif $INTEL_MAC; then
+    echo
+    bold "Diatom uses PyTorch for its fast solver, but PyTorch no longer"
+    bold "supports Intel Macs (last compatible version: 2.2, from 2024)."
+    if confirm "Try installing the old PyTorch 2.2 anyway? (If it fails, Diatom uses the slower SciPy solver.)"; then
+        "$ENV_PYTHON" -m pip install "torch==2.2.2" && TORCH_OK=true
+    fi
+else
+    echo
+    bold "Diatom requires PyTorch for the fast Apple-Silicon solver"
+    bold "(~800 MB on disk — the biggest single package)."
+    note "Without it, solves still work but take roughly 10x longer."
+    if confirm "Confirm to proceed with the installation."; then
+        "$ENV_PYTHON" -m pip install torch && TORCH_OK=true
+    fi
+fi
+$TORCH_OK || note "Skipping PyTorch — the solver will use the slower SciPy fallback."
+
+IMAGEIO_OK=false
+if has_pkg imageio; then
+    IMAGEIO_OK=true
+    note "imageio already installed. ✓"
+else
+    echo
+    bold "Diatom requires imageio to export animated GIFs of the"
+    bold "optimization (small download)."
+    note "Without it, everything works except the GIF component."
+    if confirm "Confirm to proceed with the installation."; then
+        "$CONDA_BIN" install -n "$ENV_NAME" -c conda-forge -y imageio && IMAGEIO_OK=true
+    fi
+fi
+$IMAGEIO_OK || note "Skipping imageio — the GIF component will be unavailable."
+
+# ── 4. record locations for the Grasshopper components ───────────────
+mkdir -p "$CONFIG_DIR"
+cat > "$CONFIG_FILE" <<EOF
+{
+  "project_dir": "$PROJECT_DIR",
+  "python_path": "$ENV_PYTHON",
+  "installed_miniforge": $INSTALLED_MINIFORGE,
+  "conda_root": "$CONDA_ROOT"
+}
+EOF
+echo
+note "Wrote $CONFIG_FILE ✓"
+note "(This is how the Grasshopper components find Diatom — you can"
+note " keep the Diatom folder wherever it is now. If you move it later,"
+note " just run install.sh again.)"
+
+# ── 5. self-test ─────────────────────────────────────────────────────
+echo
+note "Running a self-test…"
+export DIATOM_DIR="$PROJECT_DIR"
+if "$ENV_PYTHON" - <<'EOF'
+import sys, os
+sys.path.insert(0, os.environ["DIATOM_DIR"])
+import numpy, scipy, trimesh, skimage, matplotlib
+import pytopo3d.core.optimizer
+print("   core packages + solver import cleanly ✓")
+try:
+    import torch
+    print("   fast PyTorch solver available ✓")
+except ImportError:
+    print("   PyTorch not installed - SciPy fallback will be used")
+try:
+    import imageio
+    print("   GIF export available ✓")
+except ImportError:
+    print("   imageio not installed - GIF component disabled")
+EOF
+then
+    :
+else
+    fail "Self-test failed — scroll up for the error. Re-running install.sh is safe."
+fi
+
+echo
+bold "✅ Diatom is installed."
+note "Next steps:"
+note "  1. Open   examples/quickstart.3dm   in Rhino 8."
+note "  2. In Rhino, type 'Grasshopper' and open   Diatom.gh"
+note "     from this folder."
+note "  3. Follow   examples/quickstart-guide.md"
+echo

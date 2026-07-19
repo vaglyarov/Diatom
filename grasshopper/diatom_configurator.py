@@ -1,0 +1,196 @@
+# Diatom Configurator - solver settings aggregator - Rhino 8 Script-Mode
+# ────────────────────────────────────────────────────────────────
+# Collects ALL solver settings into one JSON spec string for the Diatom
+# Solver `configure` input. Pure function: no state, no scheduling, no
+# disk I/O. Every input is optional - unconnected inputs fall back to the
+# defaults shown below, so the emitted spec is always complete.
+#
+# The Live Preview and GIF components now funnel THROUGH this component
+# (netlist routing):
+#   "Diatom Live Preview" `preview` -> `live_preview` here
+#   "Diatom GIF Export"   `gif`     -> `gif_export` here
+# Leave them unwired and the solve runs with live preview / GIF off.
+#
+# INPUTS (add via ZUI zoom, rename each; all Item access):
+#   live_preview   str    From Diatom Live Preview      (default off)
+#   volfrac        float  Volume fraction               (default 0.3)
+#   penal          float  SIMP penalty                  (default 3.0)
+#   rmin           float  Filter radius in voxels       (default 1.5)
+#   maxloop        int    Max iterations                (default 200)
+#   tolx           float  Convergence tolerance         (default 0.01)
+#   iso_threshold  float  STL isosurface threshold      (default 0.5)
+#   remove_islands bool   Drop floating material        (default True)
+#   symmetry       str    Mirror axes "x"/"y"/"z" or combos like "xz";
+#                         "" or "none" = off            (default "")
+#                         (mirrors the design about the domain's mid-plane
+#                          perpendicular to each listed world axis)
+#   bake           bool   Bake the finished result to Rhino layer
+#                         'topo_result'                 (default False)
+#   gif_export     str    From Diatom GIF Export        (default off)
+#
+# OUTPUTS:
+#   settings   str - connect to the Diatom Solver `configure` input
+#
+# MIGRATING A "Diatom Options" COMPONENT ON THE CANVAS:
+#   1. Add three inputs (ZUI plus button): `live_preview` (str, ITEM),
+#      `gif_export` (str, ITEM), `bake` (bool, ITEM).
+#   2. Rename the `options_spec` output to `settings`.
+#   3. Paste this script. Wire: Diatom Live Preview `preview` ->
+#      `live_preview`, Diatom GIF Export `gif` -> `gif_export`,
+#      `settings` -> Diatom Solver `configure`.
+# ────────────────────────────────────────────────────────────────
+
+import json
+
+SPEC_NAME = "diatom_settings"
+
+# Tooltips for the input params (hover text; defaults in brackets).
+# Applied on every run, so a rebuilt component picks them up automatically.
+INPUT_HINTS = {
+    "live_preview":   "Wire from a Diatom Live Preview component to watch "
+                      "the design evolve during a solve. [off]",
+    "volfrac":        "Volume fraction - share of the domain filled with "
+                      "material, 0-1. [0.3]",
+    "penal":          "SIMP penalization power. [3.0]",
+    "rmin":           "Smoothing filter radius in voxels, not model units. "
+                      "Values of 1 or below switch the filter off. [1.5]",
+    "maxloop":        "Maximum optimization iterations. [200]",
+    "tolx":           "Convergence tolerance - stop when the design changes "
+                      "less than this. [0.01]",
+    "iso_threshold":  "Density threshold for the result mesh surface, "
+                      "0-1. [0.5]",
+    "remove_islands": "Remove floating material not connected to the main "
+                      "structure. [True]",
+    "symmetry":       "Mirror the design about the domain mid-planes: 'x', "
+                      "'y', 'z' or combos like 'xz'; empty = off. [off]",
+    "bake":           "Bake the result mesh to Rhino layer 'topo_result' "
+                      "when the run finishes. [False]",
+    "gif_export":     "Wire from a Diatom GIF Export component to record "
+                      "an iteration GIF during the solve. [off]",
+}
+
+# Fallbacks when the Live Preview / GIF Export components are not wired.
+PV_OFF = {"enabled": False, "frequency": 10}
+GIF_OFF = {"enabled": False, "frequency": 5, "style": "isometric", "fps": 8}
+
+
+def apply_input_hints(hints):
+    """Set tooltip descriptions on the input params (idempotent)."""
+    try:
+        for p in ghenv.Component.Params.Input:
+            hint = hints.get(p.NickName)
+            if hint and p.Description != hint:
+                p.Description = hint
+    except Exception:
+        pass
+
+
+_messages = []
+
+
+def log(msg):
+    _messages.append(str(msg))
+
+
+def add_warning(msg):
+    import Grasshopper
+    log("WARNING: " + msg)
+    ghenv.Component.AddRuntimeMessage(
+        Grasshopper.Kernel.GH_RuntimeMessageLevel.Warning, msg
+    )
+
+
+def val(name, fallback):
+    """Default for unconnected (None) or never-added inputs."""
+    x = globals().get(name)
+    return fallback if x is None else x
+
+
+def parse_subspec(name, expected_spec, fallback, source_hint):
+    """Embed a Live Preview / GIF Export spec wired into this component.
+    Unwired → fallback (off); wrong wire → warning + fallback."""
+    raw = globals().get(name)
+    if raw is None or not str(raw).strip():
+        return dict(fallback)
+    try:
+        data = json.loads(str(raw))
+    except Exception as e:
+        add_warning("%s is not valid JSON (%s) - wire it from a %s "
+                    "component; running with it off" % (name, e, source_hint))
+        return dict(fallback)
+    if data.get("spec") != expected_spec:
+        add_warning("%s does not come from a %s component (got: %.60s...); "
+                    "running with it off" % (name, source_hint, str(raw)))
+        return dict(fallback)
+    merged = dict(fallback)
+    for key in fallback:
+        if key in data:
+            merged[key] = data[key]
+    return merged
+
+
+try:
+    apply_input_hints(INPUT_HINTS)
+
+    sym_raw = str(val("symmetry", "")).strip().lower()
+    if sym_raw in ("none", "off", "false", "0"):
+        sym_raw = ""
+    sym = ""
+    for ch in sym_raw:
+        if ch in "xyz" and ch not in sym:
+            sym += ch
+    leftover = [ch for ch in sym_raw if ch not in "xyz ,;+"]
+    if leftover:
+        add_warning(
+            "symmetry '%s' contains unknown characters - using '%s' "
+            "(valid: x, y, z and combinations like xz)" % (sym_raw, sym)
+        )
+
+    pv = parse_subspec("live_preview", "diatom_live_preview", PV_OFF,
+                       "Diatom Live Preview")
+    gif = parse_subspec("gif_export", "diatom_gif", GIF_OFF,
+                        "Diatom GIF Export")
+
+    options = {
+        "spec": SPEC_NAME,
+        "version": 1,
+        "volfrac": float(val("volfrac", 0.3)),
+        "penal": float(val("penal", 3.0)),
+        "rmin": float(val("rmin", 1.5)),
+        "maxloop": int(val("maxloop", 200)),
+        "tolx": float(val("tolx", 0.01)),
+        "iso_threshold": float(val("iso_threshold", 0.5)),
+        "remove_islands": bool(val("remove_islands", True)),
+        "symmetry": sym,
+        "bake": bool(val("bake", False)),
+        "live_preview": pv,
+        "gif": gif,
+    }
+    if options["rmin"] <= 1.0:
+        add_warning(
+            "rmin = %.3g voxels: at 1.0 or below the smoothing filter is "
+            "OFF and thin, checkerboard-like features appear. rmin is "
+            "measured in voxels (grid cells), not model units - 1.5 to 3 "
+            "is typical." % options["rmin"]
+        )
+
+    settings = json.dumps(options)
+
+    log("settings ready:")
+    for k in ("volfrac", "penal", "rmin", "maxloop", "tolx",
+              "iso_threshold", "remove_islands", "symmetry", "bake"):
+        log("  %s = %s" % (k, options[k]))
+    log("  live preview = %s"
+        % ("every %d iteration(s)" % pv["frequency"]
+           if pv["enabled"] else "off"))
+    log("  GIF = %s"
+        % ("%s style, frame every %d iteration(s), %d fps"
+           % (gif["style"], gif["frequency"], gif["fps"])
+           if gif["enabled"] else "off"))
+
+except Exception as e:
+    import traceback
+    settings = None
+    log("SCRIPT ERROR: %s\n%s" % (e, traceback.format_exc()))
+
+print("\n".join(_messages))
