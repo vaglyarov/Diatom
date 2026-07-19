@@ -12,7 +12,7 @@ freezes, even mid-optimization.
 ![Diatom optimizing a bridge — material converging on a load-bearing arch](assets/hero.gif)
 
 *The quickstart example: a loaded block (blue = load, red = supports)
-optimized into an arch bridge over 30 iterations.*
+optimized into a simple cantilever over 30 iterations.*
 
 ## What you need
 
