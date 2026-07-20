@@ -211,7 +211,53 @@ note "(This is how the Grasshopper components find Diatom — you can"
 note " keep the Diatom folder wherever it is now. If you move it later,"
 note " just run install.sh again.)"
 
-# ── 5. self-test ─────────────────────────────────────────────────────
+# ── 5. install the Grasshopper components (Diatom ribbon tab) ─────────
+# Copies the .ghuser UserObjects into Grasshopper so the 11 Diatom
+# components appear on their own "Diatom" ribbon tab, each with an icon.
+# This is optional: the same components already live inside Diatom.gh.
+UO_SRC="$PROJECT_DIR/userobjects"
+GH_PLUGIN_GUID="Grasshopper (b45a29b1-4343-4035-989e-044e8580d9cf)"
+PLUGINS_DIR="$HOME/Library/Application Support/McNeel/Rhinoceros/8.0/Plug-ins"
+
+if [ -d "$UO_SRC" ] && ls "$UO_SRC"/*.ghuser >/dev/null 2>&1; then
+    echo
+    bold "Diatom can add a 'Diatom' tab to the Grasshopper ribbon,"
+    bold "with an icon for each of the 11 components."
+    note "This copies 11 small .ghuser files into Grasshopper's UserObjects"
+    note "folder. The components also remain available inside Diatom.gh."
+    if confirm "Add the Diatom tab to Grasshopper?"; then
+        # Prefer the known Grasshopper plugin folder; else match any "Grasshopper (…)".
+        GH_PLUGIN_DIR=""
+        if [ -d "$PLUGINS_DIR/$GH_PLUGIN_GUID" ]; then
+            GH_PLUGIN_DIR="$PLUGINS_DIR/$GH_PLUGIN_GUID"
+        else
+            for d in "$PLUGINS_DIR"/Grasshopper\ \(*\); do
+                [ -d "$d" ] && GH_PLUGIN_DIR="$d" && break
+            done
+        fi
+        # If Grasshopper has never been run, create the standard folder so the
+        # components are ready the first time it starts.
+        [ -z "$GH_PLUGIN_DIR" ] && GH_PLUGIN_DIR="$PLUGINS_DIR/$GH_PLUGIN_GUID"
+
+        UO_DEST="$GH_PLUGIN_DIR/UserObjects"
+        if mkdir -p "$UO_DEST"; then
+            n=0
+            for f in "$UO_SRC"/*.ghuser; do
+                cp -f "$f" "$UO_DEST/" && n=$((n+1)) && note "installed $(basename "$f")"
+            done
+            note "Copied $n component(s) to:"
+            note "  $UO_DEST"
+            note "Restart Grasshopper (or Rhino) to see the Diatom tab."
+        else
+            note "Could not create $UO_DEST — skipping the ribbon tab."
+            note "The components are still available inside Diatom.gh."
+        fi
+    else
+        note "Skipped — use the components from Diatom.gh instead."
+    fi
+fi
+
+# ── 6. self-test ─────────────────────────────────────────────────────
 echo
 note "Running a self-test…"
 export DIATOM_DIR="$PROJECT_DIR"
@@ -245,4 +291,9 @@ note "  1. Open   examples/quickstart.3dm   in Rhino 8."
 note "  2. In Rhino, type 'Grasshopper' and open   Diatom.gh"
 note "     from this folder."
 note "  3. Follow   examples/quickstart-guide.md"
+if [ -n "${UO_DEST:-}" ]; then
+note ""
+note "If you added the Diatom tab, restart Grasshopper and look for the"
+note "'Diatom' tab on the ribbon — you can build definitions from there too."
+fi
 echo

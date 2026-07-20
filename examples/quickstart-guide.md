@@ -60,3 +60,8 @@ because that *is* the strongest shape for this situation.
   result mesh as STL, and the GIF if you enabled it.
 - **The GIF Export component** records the evolving design as an
   animated GIF — enable its toggle before starting a run.
+- **Building from scratch?** If you accepted the installer's offer to add
+  the **Diatom tab** to the Grasshopper ribbon, you don't need `Diatom.gh`
+  at all — drop the components straight from the tab (grouped
+  `Setup → Model → Solve → Output`) and wire them yourself. `Diatom.gh`
+  is just the pre-wired version of the same components.

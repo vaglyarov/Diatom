@@ -45,6 +45,10 @@ optimized into an arch bridge over 30 iterations.*
    or paste it into an AI assistant and ask for a summary. It never
    uses `sudo` and touches only the locations it prints.
 
+   Near the end, the installer offers to add a **Diatom tab** to the
+   Grasshopper ribbon (see below) — say yes for the plugin-like
+   experience, or skip it and work from `Diatom.gh`.
+
 4. **Try it:** open `examples/quickstart.3dm` in Rhino 8, type
    `Grasshopper`, open `Diatom.gh`, and follow the
    [quickstart guide](examples/quickstart-guide.md).
@@ -74,6 +78,20 @@ DiatomLoads ───┘        ↑               ↑  ↑            + DiatomDa
 | **DiatomData** | Convergence graphs and run statistics |
 | **DiatomLivePreview** | Draws the evolving design in the viewport during the solve |
 | **DiatomGIFExport** | Records the optimization as an animated GIF |
+
+## Two ways to place the components
+
+- **From `Diatom.gh`** — the demo definition ships with every component
+  already wired up; copy the ones you need onto your own canvas.
+- **From the Diatom ribbon tab** — if you accepted the installer's offer
+  (or run `bash install.sh` again and say yes), the 11 components appear
+  on a **Diatom** tab, grouped into `Setup → Model → Solve → Output`
+  panels, each with its own icon. Drop them straight from the ribbon like
+  any other plugin.
+
+Both give you the exact same components — having Diatom.gh open *and* the
+ribbon tab installed is expected, not a conflict. Restart Grasshopper
+after installing so the tab appears.
 
 ## Uninstall
 

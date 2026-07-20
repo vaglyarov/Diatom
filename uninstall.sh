@@ -87,7 +87,62 @@ if [ -d "$HOME/Diatom_runs" ]; then
     fi
 fi
 
-# ── 4. configuration ─────────────────────────────────────────────────
+# ── 4. the Grasshopper ribbon tab (Diatom UserObjects) ───────────────
+# Removes ONLY the .ghuser files that Diatom installed, matched by exact
+# name — never a wildcard, so any other UserObjects you have are untouched.
+PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+GH_PLUGIN_GUID="Grasshopper (b45a29b1-4343-4035-989e-044e8580d9cf)"
+UO_DEST="$HOME/Library/Application Support/McNeel/Rhinoceros/8.0/Plug-ins/$GH_PLUGIN_GUID/UserObjects"
+
+# The set of files Diatom ships (fall back to a fixed list if the source
+# folder is already gone).
+DIATOM_UO_NAMES=""
+if [ -d "$PROJECT_DIR/userobjects" ]; then
+    for f in "$PROJECT_DIR/userobjects"/*.ghuser; do
+        [ -e "$f" ] && DIATOM_UO_NAMES="$DIATOM_UO_NAMES
+$(basename "$f")"
+    done
+fi
+if [ -z "$DIATOM_UO_NAMES" ]; then
+    DIATOM_UO_NAMES="Diatom Domain.ghuser
+Diatom Supports.ghuser
+Diatom Loads.ghuser
+Diatom Environment.ghuser
+Diatom Model.ghuser
+Diatom Configurator.ghuser
+Diatom Solver.ghuser
+Diatom Live Preview.ghuser
+Diatom Result.ghuser
+Diatom Data.ghuser
+Diatom GIF.ghuser"
+fi
+
+if [ -d "$UO_DEST" ]; then
+    present=0
+    while IFS= read -r nm; do
+        [ -n "$nm" ] && [ -f "$UO_DEST/$nm" ] && present=$((present+1))
+    done <<EOF
+$DIATOM_UO_NAMES
+EOF
+    if [ "$present" -gt 0 ]; then
+        if confirm "Remove the Diatom tab from Grasshopper ($present component file(s))?"; then
+            removed=0
+            while IFS= read -r nm; do
+                if [ -n "$nm" ] && [ -f "$UO_DEST/$nm" ]; then
+                    rm -f "$UO_DEST/$nm" && removed=$((removed+1))
+                fi
+            done <<EOF
+$DIATOM_UO_NAMES
+EOF
+            note "Removed $removed Diatom UserObject(s). ✓"
+            note "Restart Grasshopper to clear the Diatom tab."
+        else
+            note "Keeping the Diatom tab."
+        fi
+    fi
+fi
+
+# ── 5. configuration ─────────────────────────────────────────────────
 if [ -d "$CONFIG_DIR" ]; then
     if confirm "Remove the Diatom configuration (~/.diatom)?"; then
         rm -rf "$CONFIG_DIR" && note "Configuration removed. ✓"

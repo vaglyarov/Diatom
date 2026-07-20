@@ -110,7 +110,31 @@ New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
 } | ConvertTo-Json | Set-Content -Path $ConfigFile -Encoding UTF8
 Write-Host "  Wrote $ConfigFile"
 
-# ── 4. self-test ─────────────────────────────────────────────────────
+# ── 4. install the Grasshopper components (Diatom ribbon tab) ─────────
+# Copies the .ghuser UserObjects so the 11 Diatom components appear on a
+# "Diatom" ribbon tab. Optional: they also live inside Diatom.gh.
+$UoSrc = Join-Path $ProjectDir "userobjects"
+if ((Test-Path $UoSrc) -and (Get-ChildItem -Path $UoSrc -Filter *.ghuser -ErrorAction SilentlyContinue)) {
+    Write-Host ""
+    Write-Host "  Diatom can add a 'Diatom' tab to the Grasshopper ribbon,"
+    Write-Host "  with an icon for each of the 11 components."
+    if (Confirm-Step "Add the Diatom tab to Grasshopper?") {
+        $UoDest = Join-Path $env:APPDATA "Grasshopper\UserObjects"
+        New-Item -ItemType Directory -Force -Path $UoDest | Out-Null
+        $n = 0
+        foreach ($f in Get-ChildItem -Path $UoSrc -Filter *.ghuser) {
+            Copy-Item -Path $f.FullName -Destination $UoDest -Force
+            Write-Host "  installed $($f.Name)"
+            $n++
+        }
+        Write-Host "  Copied $n component(s) to $UoDest"
+        Write-Host "  Restart Grasshopper (or Rhino) to see the Diatom tab."
+    } else {
+        Write-Host "  Skipped - use the components from Diatom.gh instead."
+    }
+}
+
+# ── 5. self-test ─────────────────────────────────────────────────────
 Write-Host ""
 Write-Host "  Running a self-test..."
 $env:DIATOM_DIR = $ProjectDir
