@@ -266,28 +266,29 @@ else
 fi
 [ -x "$ENV_PYTHON" ] || fail "Environment creation did not produce a python at $ENV_PYTHON"
 
+# PyTorch comes from conda-forge (package name "pytorch", module name "torch"),
+# NOT from pip. The pip wheel bundles its own libomp while conda-forge's
+# scientific stack links another, and whichever loads second raises OMP Error
+# #15 and calls abort() — a hard process kill that no except clause can catch.
+# Installing from conda-forge means one OpenMP runtime and no such conflict.
+#
+# This also covers Intel Macs, which used to be offered the last upstream
+# wheel (2.2, from 2024) because PyTorch stopped publishing Intel-Mac wheels.
+# conda-forge builds from source and still ships current osx-64 builds, so
+# both architectures now get the same modern version — arm64 resolves to a
+# cpu_generic build, Intel to a cpu_mkl one. Diatom only ever uses torch for
+# CPU sparse matrix-vector work, so neither needs GPU support.
 TORCH_OK=false
 if has_pkg torch; then
     TORCH_OK=true
     note "PyTorch already installed. ✓"
-elif $INTEL_MAC; then
-    echo
-    bold "Diatom uses PyTorch for its fast solver, but PyTorch no longer"
-    bold "supports Intel Macs (last compatible version: 2.2, from 2024)."
-    if confirm "Try installing the old PyTorch 2.2 anyway? (If it fails, Diatom uses the slower SciPy solver.)"; then
-        "$ENV_PYTHON" -m pip install "torch==2.2.2" && TORCH_OK=true
-    fi
 else
     echo
-    bold "Diatom requires PyTorch for the fast Apple-Silicon solver"
+    bold "Diatom requires PyTorch for the fast solver"
     bold "(~800 MB on disk — the biggest single package)."
     note "Without it, solves still work but take roughly 10x longer."
     if confirm "Confirm to proceed with the installation."; then
-        # A major-version ceiling, not a tested pin: torch is optional and the
-        # reference environment ships without it, so there is no verified
-        # version to name here. The ceiling just stops a future torch 3.x from
-        # changing the solver API out from under Diatom.
-        "$ENV_PYTHON" -m pip install "torch>=2,<3" && TORCH_OK=true
+        "$CONDA_BIN" install -n "$ENV_NAME" -c conda-forge -y pytorch=2.12 && TORCH_OK=true
     fi
 fi
 $TORCH_OK || note "Skipping PyTorch — the solver will use the slower SciPy fallback."

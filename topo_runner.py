@@ -773,6 +773,16 @@ def run(cfg, out_dir):
                     "falling back to SciPy CG")
         return _scipy_cg_solver(A, b)
 
+    # ORDER-SENSITIVE: torch must not be imported before numpy/scipy/trimesh.
+    # conda-forge's scientific stack and the pip torch wheel each ship their
+    # own libomp, and whichever loads second raises OMP Error #15 and calls
+    # abort(). That kills the process outright — the except below cannot catch
+    # it, because it is not a Python exception. This is safe today only
+    # because numpy, trimesh and scipy are imported at module scope (top of
+    # this file) and this probe runs inside run(). If those module-level
+    # imports are ever made lazy, torch will start aborting on Apple Silicon
+    # instead of falling back. Verified: "import torch" alone aborts in a
+    # conda-forge env; "import numpy, scipy" first then torch succeeds.
     try:
         import torch  # noqa: F401 - probe availability
         import warnings

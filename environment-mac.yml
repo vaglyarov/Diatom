@@ -8,10 +8,12 @@
 # kept in step by hand; if you edit one, edit the other.
 #
 # Notes:
-#  - torch powers the fast CPU conjugate-gradient solver (~10x faster than
-#    the SciPy fallback on Apple Silicon). PyTorch dropped Intel-Mac
-#    support after v2.2; on Intel Macs skip it and Diatom falls back to
-#    SciPy automatically.
+#  - pytorch powers the fast CPU conjugate-gradient solver (~10x faster than
+#    the SciPy fallback). It is the conda-forge build, not the pip wheel —
+#    see the note beside it below. conda-forge still builds osx-64, so Intel
+#    Macs get a current version too rather than the 2024-era 2.2 that was the
+#    last upstream Intel-Mac wheel. If it is absent for any reason, Diatom
+#    falls back to SciPy automatically.
 #  - imageio is only needed for the GIF-export component.
 #  - No pypardiso/cupy here: neither installs on Apple Silicon.
 #  - rtree and networkx look optional but are NOT: trimesh imports them
@@ -42,9 +44,11 @@ dependencies:
   - networkx=3.6
   # gif export (optional at runtime)
   - imageio=2.37
+  # Fast solver (optional at runtime; SciPy fallback exists). From conda-forge
+  # rather than pip: the pip wheel bundles its own libomp, which collides with
+  # the one this stack already links and aborts the process with OMP Error #15
+  # instead of raising something catchable. Package is "pytorch", module is
+  # "torch". conda-forge also still builds osx-64, so Intel Macs get this same
+  # version rather than the 2024-era 2.2 that upstream last shipped for them.
+  - pytorch=2.12
   - pip
-  - pip:
-      # Fast solver (optional at runtime; SciPy fallback exists). A major
-      # ceiling rather than a tested pin — the reference environment ships
-      # without torch, so there is no verified version to name here.
-      - torch>=2,<3
