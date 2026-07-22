@@ -4,3 +4,6 @@ __pycache__/
 results/
 runs/
 *.ghx.bak
+# Rhino writes a .rhl lock file next to any open .3dm; it records the
+# machine and user name, so it must never reach the public repo.
+*.rhl
