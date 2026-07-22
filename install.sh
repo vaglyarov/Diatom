@@ -10,7 +10,7 @@
 #    1. Checks that this is a Mac (Apple Silicon is the tested target).
 #    2. Finds an existing conda installation, or — with your permission —
 #       installs Miniforge (a free, open-source Python manager, ~500 MB).
-#    3. Creates a Python environment named "pytopo3d" with the solver
+#    3. Creates a Python environment named "diatom" with the solver
 #       packages, asking you to confirm each package group (~1 GB total).
 #    4. Records where Diatom lives in ~/.diatom/config.json so the
 #       Grasshopper components find everything automatically.
@@ -20,7 +20,16 @@
 # ────────────────────────────────────────────────────────────────────
 set -u
 
-ENV_NAME="pytopo3d"
+ENV_NAME="diatom"
+# The packages the solver cannot run without, as <module>:<conda package>
+# (the two names differ for scikit-image and pillow). Keep in sync with
+# environment-mac.yml. rtree and networkx are trimesh's lazily-imported
+# helpers: without them everything imports fine and the first solve fails.
+CORE_PAIRS="numpy:numpy scipy:scipy skimage:scikit-image trimesh:trimesh
+            PIL:pillow matplotlib:matplotlib pandas:pandas
+            rtree:rtree networkx:networkx"
+CORE_PKGS="$(for p in $CORE_PAIRS; do printf '%s ' "${p##*:}"; done)"
+CORE_PKGS="${CORE_PKGS% }"
 # The folder this script lives in = the Diatom project folder.
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CONFIG_DIR="$HOME/.diatom"
@@ -30,6 +39,8 @@ MINIFORGE_URL_INTEL="https://github.com/conda-forge/miniforge/releases/latest/do
 
 bold()  { printf '\033[1m%s\033[0m\n' "$1"; }
 note()  { printf '   %s\n' "$1"; }
+# A space-separated package list, printed the way a person reads one.
+commas() { printf '%s' "$*" | tr ' ' ',' | sed 's/,/, /g'; }
 fail()  { printf '\n❌ %s\n' "$1"; exit 1; }
 
 # Ask a yes/no question. Default is yes: plain Enter accepts.
@@ -131,32 +142,78 @@ fi
 CONDA_ROOT="$(dirname "$(dirname "$CONDA_BIN")")"
 ENV_PYTHON="$CONDA_ROOT/envs/$ENV_NAME/bin/python"
 
-if [ -x "$ENV_PYTHON" ]; then
-    echo
-    note "A '$ENV_NAME' environment already exists."
-    if confirm_no "Delete it and reinstall from scratch?"; then
-        "$CONDA_BIN" env remove -n "$ENV_NAME" -y || fail "Could not remove the existing environment."
-    fi
+# Did *we* create this environment, or was one called "$ENV_NAME" already
+# here? The uninstaller needs to know, so that it only ever deletes an
+# environment Diatom made. (Diatom v0.1.0 used the name "pytopo3d", which
+# collides with upstream PyTopo3D's own environment — hence "diatom".)
+# A previous install already answered this - don't lose it by re-running.
+CREATED_ENV=false
+if [ -f "$CONFIG_FILE" ] && grep -q '"created_env": true' "$CONFIG_FILE" \
+   && [ -x "$ENV_PYTHON" ]; then
+    CREATED_ENV=true
 fi
-
-if [ ! -x "$ENV_PYTHON" ]; then
-    # Keep these package groups in sync with environment-mac.yml.
-    echo
-    bold "Diatom requires the scientific core to function:"
-    note "numpy, scipy, scikit-image, trimesh, pillow, matplotlib, pandas"
-    note "(~700 MB on disk, from the community conda-forge channel)"
-    confirm "Confirm to proceed with the installation." || fail "The scientific core is required — installation cancelled."
-    "$CONDA_BIN" create -n "$ENV_NAME" -c conda-forge -y python=3.11 \
-        numpy scipy scikit-image trimesh pillow matplotlib pandas \
-        || fail "Package installation failed. Re-run install.sh to try again."
-fi
-[ -x "$ENV_PYTHON" ] || fail "Environment creation did not produce a python at $ENV_PYTHON"
 
 # Check whether a package is present without loading it (loading torch's
 # native libraries can abort in a non-interactive shell).
 has_pkg() {
     "$ENV_PYTHON" -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('$1') else 1)" >/dev/null 2>&1
 }
+
+# The conda names of the $CORE_PAIRS packages this environment lacks.
+core_missing() {
+    local missing=""
+    for pair in $CORE_PAIRS; do
+        has_pkg "${pair%%:*}" || missing="$missing ${pair##*:}"
+    done
+    printf '%s' "${missing# }"
+}
+
+if [ -x "$ENV_PYTHON" ]; then
+    echo
+    if $CREATED_ENV; then
+        note "The '$ENV_NAME' environment Diatom created is still here."
+    else
+        note "A '$ENV_NAME' environment already exists, which Diatom did not"
+        note "create — it will be reused as-is, and the uninstaller will"
+        note "leave it alone."
+    fi
+    if confirm_no "Delete it and reinstall from scratch?"; then
+        "$CONDA_BIN" env remove -n "$ENV_NAME" -y || fail "Could not remove the existing environment."
+        CREATED_ENV=false
+    fi
+fi
+
+if [ ! -x "$ENV_PYTHON" ]; then
+    # Keep this list in sync with environment-mac.yml (see $CORE_PKGS above).
+    echo
+    bold "Diatom requires the scientific core to function:"
+    note "$(commas "$CORE_PKGS")"
+    note "(~700 MB on disk, from the community conda-forge channel)"
+    confirm "Confirm to proceed with the installation." || fail "The scientific core is required — installation cancelled."
+    # shellcheck disable=SC2086
+    "$CONDA_BIN" create -n "$ENV_NAME" -c conda-forge -y python=3.11 $CORE_PKGS \
+        || fail "Package installation failed. Re-run install.sh to try again."
+    CREATED_ENV=true
+else
+    # The environment was kept. It may predate a Diatom update that added a
+    # package, so top it up rather than making the user rebuild ~1.5 GB.
+    MISSING="$(core_missing)"
+    if [ -n "$MISSING" ]; then
+        echo
+        bold "This environment is missing packages Diatom now needs:"
+        note "$(commas "$MISSING")"
+        note "Without them the install looks fine but the first solve fails."
+        note "Only the missing packages are downloaded — nothing is rebuilt."
+        confirm "Install them now?" || fail "Those packages are required — installation cancelled."
+        # shellcheck disable=SC2086
+        "$CONDA_BIN" install -n "$ENV_NAME" -c conda-forge -y $MISSING \
+            || fail "Could not install the missing packages. Re-run install.sh to try again."
+        note "Environment repaired. ✓"
+    else
+        note "All required packages are present. ✓"
+    fi
+fi
+[ -x "$ENV_PYTHON" ] || fail "Environment creation did not produce a python at $ENV_PYTHON"
 
 TORCH_OK=false
 if has_pkg torch; then
@@ -202,6 +259,7 @@ cat > "$CONFIG_FILE" <<EOF
   "project_dir": "$PROJECT_DIR",
   "python_path": "$ENV_PYTHON",
   "installed_miniforge": $INSTALLED_MINIFORGE,
+  "created_env": $CREATED_ENV,
   "conda_root": "$CONDA_ROOT"
 }
 EOF
@@ -258,26 +316,13 @@ if [ -d "$UO_SRC" ] && ls "$UO_SRC"/*.ghuser >/dev/null 2>&1; then
 fi
 
 # ── 6. self-test ─────────────────────────────────────────────────────
+# Not just imports: tools/selftest.py voxelizes a small test model through
+# the real solver pipeline, so an environment that imports cleanly but
+# cannot actually solve is caught here rather than by the first user run.
 echo
-note "Running a self-test…"
+note "Running a self-test on a small test model…"
 export DIATOM_DIR="$PROJECT_DIR"
-if "$ENV_PYTHON" - <<'EOF'
-import sys, os
-sys.path.insert(0, os.environ["DIATOM_DIR"])
-import numpy, scipy, trimesh, skimage, matplotlib
-import pytopo3d.core.optimizer
-print("   core packages + solver import cleanly ✓")
-try:
-    import torch
-    print("   fast PyTorch solver available ✓")
-except ImportError:
-    print("   PyTorch not installed - SciPy fallback will be used")
-try:
-    import imageio
-    print("   GIF export available ✓")
-except ImportError:
-    print("   imageio not installed - GIF component disabled")
-EOF
+if "$ENV_PYTHON" "$PROJECT_DIR/tools/selftest.py"
 then
     :
 else

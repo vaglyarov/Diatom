@@ -1,17 +1,36 @@
-# Diatom build tools
+# Diatom tools
 
-Scripts that turn the canonical component sources in `../grasshopper/*.py`
-into the packaged **Diatom ribbon tab** (`../userobjects/*.ghuser`) that
-`install.sh` copies into Grasshopper.
+`selftest.py` is run for you by the installers and is safe to run yourself.
+The rest are build tools: they turn the canonical component sources in
+`../grasshopper/*.py` into the packaged **Diatom ribbon tab**
+(`../userobjects/*.ghuser`) that `install.sh` copies into Grasshopper. You
+only need those when the component code or icons change — end users install
+the pre-built `.ghuser` files from the release zip.
 
-You only need these when the component code or icons change. End users never
-run them — they install the pre-built `.ghuser` files from the release zip.
+## Checking an installation
 
-## Files
+`selftest.py` proves an environment can actually solve. It writes a small box
+model to a temp folder and voxelizes it through `topo_runner.py --preview`,
+the same code path a real solve takes:
+
+```bash
+~/miniconda3/envs/diatom/bin/python tools/selftest.py
+```
+
+Exit code 0 means the install is good; anything else prints what is missing
+and what to do. Set `DIATOM_SELFTEST_KEEP=1` to keep the temp folder (and its
+`topo_runner.log`) when diagnosing a failure.
+
+This deliberately runs the pipeline rather than importing package names:
+trimesh imports `rtree` and `networkx` *lazily*, so an environment missing
+them imports perfectly and only fails on the user's first solve. An
+import-only check shipped in v0.1.0 and missed exactly that.
+
+## Build tool files
 
 | File | What it does |
 |---|---|
-| `make_placeholder_icons.py` | Writes a lettered 24×24 placeholder tile for any component icon missing from `../assets/icons/`. Never overwrites a real (designed) icon. Run in the `pytopo3d` conda env (needs Pillow). |
+| `make_placeholder_icons.py` | Writes a lettered 24×24 placeholder tile for any component icon missing from `../assets/icons/`. Never overwrites a real (designed) icon. Run in the `diatom` conda env (needs Pillow). |
 | `build_userobjects.py` | Captures the 11 live Diatom components into `../userobjects/*.ghuser`. Runs **inside Rhino 8** (it needs the Grasshopper API). |
 
 ## Regenerating the ribbon tab
@@ -22,7 +41,7 @@ Do this whenever you edit a `grasshopper/*.py` component or add/replace an icon:
    `../assets/icons/ICON-BRIEF.md`), then fill any gaps with placeholders:
 
    ```bash
-   ~/miniconda3/envs/pytopo3d/bin/python tools/make_placeholder_icons.py
+   ~/miniconda3/envs/diatom/bin/python tools/make_placeholder_icons.py
    ```
 
 2. **Open the canonical `Diatom.gh`** on the Grasshopper canvas, with all 11

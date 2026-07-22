@@ -121,7 +121,7 @@ OPTION_DEFAULTS = {
     "bake": False,
 }
 
-DEFAULT_CONDA_ENV = "pytopo3d"
+DEFAULT_CONDA_ENV = "diatom"
 
 # Live in-run preview drawing (shaded, drawn in DrawViewportMeshes)
 LIVE_COLOR = System.Drawing.Color.FromArgb(120, 200, 160)
