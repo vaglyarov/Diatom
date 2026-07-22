@@ -58,10 +58,9 @@
 #   run          bool, ITEM   Toggle: True starts a run, False cancels
 #   model        str,  ITEM   From Diatom Model (required)
 #   configure    str,  ITEM   From Diatom Configurator (optional → defaults)
-#   environment  str,  ITEM   Legacy override. Normally leave this
-#                             UNWIRED and wire Diatom Environment to the
-#                             Diatom Model instead - it arrives with the
-#                             model spec. Wired here, it wins.
+#
+# There is deliberately NO `environment` input: wire Diatom Environment to
+# the Diatom Model, which passes the spec along inside `model`.
 #
 # OUTPUTS - exactly these, IN THIS ORDER:
 #   status  - THIS IS THE BUILT-IN `out` PARAM, renamed to `status`
@@ -80,16 +79,17 @@
 #      `output_dir`, `run_name`, `conda_env`, `python_path`,
 #      `project_dir`, `bake` (minus button on each).
 #   2. Add inputs so the order reads: `reset`, `run`, `model`,
-#      `configure`, `environment` (all ITEM; reset/run bool, rest str).
+#      `configure` (all ITEM; reset/run bool, rest str). If the component
+#      still has an `environment` input from an earlier version, remove it
+#      - RunScript matches inputs BY POSITION, so a leftover one shifts
+#      every argument and the component errors on its signature.
 #   3. Remove outputs `progress`, `result_mesh`, `done`, `voxel_info`,
 #      `preview_mesh`, `objective_history`, `volume_history`; rename
 #      `result_spec` to `MODEL` and add a `data` output after it.
 #   4. Paste this script. Wire: Diatom Model `model` -> `model`,
 #      Diatom Configurator `settings` -> `configure`, Button -> `reset`,
 #      Toggle -> `run`, `MODEL` -> Diatom Result, `data` -> Diatom Data.
-#      Leave `environment` unwired - wire Diatom Environment to the
-#      Diatom Model instead. (Keep the input itself: the RunScript
-#      signature matches by position, so removing it breaks the order.)
+#      Diatom Environment goes to the Diatom Model, not here.
 #   The input/output ORDER matters in SDK mode - if the component errors
 #   about the RunScript signature, check the order against the lists
 #   above.
@@ -143,8 +143,6 @@ INPUT_HINTS = {
     "model":       "Wire from a Diatom Model component. Required.",
     "configure":   "Wire from a Diatom Configurator component. "
                    "[all defaults]",
-    "environment": "Wire from a Diatom Environment component. "
-                   "[auto-detect]",
 }
 
 
@@ -1246,7 +1244,7 @@ def _unhook_legacy_live_draw():
 
 class MyComponent(Grasshopper.Kernel.GH_ScriptInstance):
 
-    def RunScript(self, reset, run, model, configure, environment):
+    def RunScript(self, reset, run, model, configure):
         globals()["_messages"] = []
 
         status = ""
@@ -1274,22 +1272,17 @@ class MyComponent(Grasshopper.Kernel.GH_ScriptInstance):
                     "preview and GIF off).")
             model_data, model_err = parse_model(model)
 
-            # Environment, in order of precedence:
-            #   1. this component's own `environment` input, when wired
-            #   2. the spec the Diatom Model carried through with the model
-            #   3. auto-detection (parse_environment's fallback)
-            #
-            # (1) beating (2) is what keeps files built against the old
-            # two-wire layout working unchanged. New files wire Environment
-            # to the Model only and arrive here via (2).
+            # The environment arrives inside the model spec: Diatom
+            # Environment wires to the Diatom Model, which passes it through.
+            # This component has no `environment` input of its own - it was
+            # removed once the Model carried it, since both always used the
+            # same one. Absent (older model specs, or no Environment wired at
+            # all), parse_environment falls back to auto-detection.
             #
             # parse_model must therefore run BEFORE this - it did not
             # originally, and nothing between the two calls uses `env`.
-            env_spec = environment
-            if not (env_spec is not None and str(env_spec).strip()):
-                if model_data:
-                    env_spec = model_data.get("environment")
-            env = parse_environment(env_spec, log)
+            env = parse_environment(
+                model_data.get("environment") if model_data else None, log)
 
             was_running = state["phase"] == "running"
             rising_edge = bool(run) and not state["last_run"]
