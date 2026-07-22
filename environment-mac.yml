@@ -1,8 +1,11 @@
 # Diatom solver environment — macOS (Apple Silicon tested; Intel untested)
 #
 # Create with:  conda env create -f environment-mac.yml
-# (install.sh does this for you, with per-group confirmation prompts.
-#  Keep the package groups here in sync with the lists in install.sh.)
+#
+# This file is the manual route. install.sh does NOT read it — it builds the
+# environment from its own CORE_PAIRS list so it can prompt per group and
+# top up an existing environment without rebuilding ~1.5 GB. The two must be
+# kept in step by hand; if you edit one, edit the other.
 #
 # Notes:
 #  - torch powers the fast CPU conjugate-gradient solver (~10x faster than
@@ -16,25 +19,32 @@
 name: diatom
 channels:
   - conda-forge
+# Versions are pinned to the minor release Diatom was tested against, so a
+# fresh install a year from now resolves to what was actually verified. conda
+# reads "numpy=2.4" as 2.4.*, so patch and security fixes still come through;
+# only the minor/major jumps that move APIs are held back. Bump deliberately,
+# after re-running tools/selftest.py in a fresh environment.
 dependencies:
   - python=3.11
   # scientific core
-  - numpy
-  - scipy
-  - scikit-image
-  - trimesh
-  - pillow
-  - matplotlib
-  - pandas
+  - numpy=2.4
+  - scipy=1.17
+  - scikit-image=0.26
+  - trimesh=4.12
+  - pillow=12.3
+  - matplotlib=3.11
+  - pandas=3.0
   # trimesh's lazily-imported helpers - required, despite being "optional"
   # deps upstream: rtree backs mesh.contains() and closest_point(), which
   # voxelize every domain/support/load region; networkx backs fill_holes()
   # and the Laplacian smoothing used on export.
-  - rtree
-  - networkx
+  - rtree=1.4
+  - networkx=3.6
   # gif export (optional at runtime)
-  - imageio
+  - imageio=2.37
   - pip
   - pip:
-      # fast solver (optional at runtime; SciPy fallback exists)
-      - torch
+      # Fast solver (optional at runtime; SciPy fallback exists). A major
+      # ceiling rather than a tested pin — the reference environment ships
+      # without torch, so there is no verified version to name here.
+      - torch>=2,<3

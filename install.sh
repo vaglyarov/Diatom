@@ -25,17 +25,46 @@ ENV_NAME="diatom"
 # (the two names differ for scikit-image and pillow). Keep in sync with
 # environment-mac.yml. rtree and networkx are trimesh's lazily-imported
 # helpers: without them everything imports fine and the first solve fails.
-CORE_PAIRS="numpy:numpy scipy:scipy skimage:scikit-image trimesh:trimesh
-            PIL:pillow matplotlib:matplotlib pandas:pandas
-            rtree:rtree networkx:networkx"
+#
+# Versions are pinned to the minor release Diatom was tested against, so a
+# fresh install a year from now resolves to what was actually verified.
+# conda reads "numpy=2.4" as 2.4.*, so patch and security updates still come
+# through; only the minor/major jumps that move APIs are held back. Bump
+# these deliberately after re-running tools/selftest.py in a fresh env.
+#
+# pip is in this list because conda's python does NOT bundle it, and the
+# PyTorch step below shells out to "$ENV_PYTHON -m pip". Without pip that
+# step fails and the installer reports a routine "Skipping PyTorch", leaving
+# the user on the ~10x slower SciPy solver after they asked for the fast one.
+# Listing it here also means core_missing() repairs environments built by the
+# installer before this was fixed.
+CORE_PAIRS="numpy:numpy=2.4 scipy:scipy=1.17 skimage:scikit-image=0.26
+            trimesh:trimesh=4.12 PIL:pillow=12.3 matplotlib:matplotlib=3.11
+            pandas:pandas=3.0 rtree:rtree=1.4 networkx:networkx=3.6
+            pip:pip"
 CORE_PKGS="$(for p in $CORE_PAIRS; do printf '%s ' "${p##*:}"; done)"
 CORE_PKGS="${CORE_PKGS% }"
 # The folder this script lives in = the Diatom project folder.
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CONFIG_DIR="$HOME/.diatom"
 CONFIG_FILE="$CONFIG_DIR/config.json"
-MINIFORGE_URL="https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-MacOSX-arm64.sh"
-MINIFORGE_URL_INTEL="https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-MacOSX-x86_64.sh"
+# Miniforge is pinned to an exact release and checked against a SHA-256 baked
+# in here, rather than tracking the moving "latest" URL. The hash lives in
+# version control on purpose: fetching it from the same server as the
+# installer would prove nothing, since anything able to swap the binary could
+# swap the checksum beside it. These values were verified against the digests
+# GitHub computes independently of the uploader.
+#
+# The cost of pinning is that this does not age on its own. To bump: pick a
+# release at https://github.com/conda-forge/miniforge/releases, update the
+# version and all three hashes from the matching .sha256 files, and re-run
+# tools/selftest.py in a fresh environment.
+MINIFORGE_VERSION="26.3.2-3"
+MINIFORGE_BASE="https://github.com/conda-forge/miniforge/releases/download/$MINIFORGE_VERSION"
+MINIFORGE_URL="$MINIFORGE_BASE/Miniforge3-$MINIFORGE_VERSION-MacOSX-arm64.sh"
+MINIFORGE_URL_INTEL="$MINIFORGE_BASE/Miniforge3-$MINIFORGE_VERSION-MacOSX-x86_64.sh"
+MINIFORGE_SHA256="59168f1e24d0a4ad9932021170809fca836cd240e183eeeb331d5bcfc0098168"
+MINIFORGE_SHA256_INTEL="39273e4c89a0a1af4538010615d44ae8f44e1af41007e02def593d20f316b003"
 
 bold()  { printf '\033[1m%s\033[0m\n' "$1"; }
 note()  { printf '   %s\n' "$1"; }
@@ -128,11 +157,33 @@ else
         ""|[yY]*) MINIFORGE_DIR="$HOME/miniforge3" ;;
         *)     MINIFORGE_DIR="${answer/#\~/$HOME}" ;;
     esac
-    URL="$MINIFORGE_URL"; $INTEL_MAC && URL="$MINIFORGE_URL_INTEL"
-    note "Downloading Miniforge…"
-    curl -fL "$URL" -o /tmp/miniforge_installer.sh || fail "Miniforge download failed — check your internet connection."
-    bash /tmp/miniforge_installer.sh -b -p "$MINIFORGE_DIR" || fail "Miniforge installation failed."
-    rm -f /tmp/miniforge_installer.sh
+    URL="$MINIFORGE_URL";  EXPECTED_SHA="$MINIFORGE_SHA256"
+    if $INTEL_MAC; then
+        URL="$MINIFORGE_URL_INTEL"; EXPECTED_SHA="$MINIFORGE_SHA256_INTEL"
+    fi
+    # A private temp dir, so this never writes to a name another user on the
+    # machine could have pre-created or symlinked somewhere else.
+    DL_DIR="$(mktemp -d)" || fail "Could not create a temporary directory."
+    DL_FILE="$DL_DIR/miniforge_installer.sh"
+    note "Downloading Miniforge $MINIFORGE_VERSION…"
+    curl -fL "$URL" -o "$DL_FILE" || { rm -rf "$DL_DIR"; fail "Miniforge download failed — check your internet connection."; }
+
+    note "Verifying the download…"
+    ACTUAL_SHA="$(shasum -a 256 "$DL_FILE" | awk '{print $1}')"
+    if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+        rm -rf "$DL_DIR"
+        echo
+        note "Expected: $EXPECTED_SHA"
+        note "Received: $ACTUAL_SHA"
+        fail "The Miniforge download does not match its expected checksum, so it was NOT run.
+   This usually means the download was corrupted or interrupted — try again.
+   If it keeps failing, do not force it: install Miniforge yourself from
+   https://github.com/conda-forge/miniforge and re-run install.sh."
+    fi
+    note "Checksum verified. ✓"
+
+    bash "$DL_FILE" -b -p "$MINIFORGE_DIR" || { rm -rf "$DL_DIR"; fail "Miniforge installation failed."; }
+    rm -rf "$DL_DIR"
     CONDA_BIN="$MINIFORGE_DIR/bin/conda"
     INSTALLED_MINIFORGE=true
     note "Miniforge installed. ✓"
@@ -232,7 +283,11 @@ else
     bold "(~800 MB on disk — the biggest single package)."
     note "Without it, solves still work but take roughly 10x longer."
     if confirm "Confirm to proceed with the installation."; then
-        "$ENV_PYTHON" -m pip install torch && TORCH_OK=true
+        # A major-version ceiling, not a tested pin: torch is optional and the
+        # reference environment ships without it, so there is no verified
+        # version to name here. The ceiling just stops a future torch 3.x from
+        # changing the solver API out from under Diatom.
+        "$ENV_PYTHON" -m pip install "torch>=2,<3" && TORCH_OK=true
     fi
 fi
 $TORCH_OK || note "Skipping PyTorch — the solver will use the slower SciPy fallback."
@@ -247,7 +302,7 @@ else
     bold "optimization (small download)."
     note "Without it, everything works except the GIF component."
     if confirm "Confirm to proceed with the installation."; then
-        "$CONDA_BIN" install -n "$ENV_NAME" -c conda-forge -y imageio && IMAGEIO_OK=true
+        "$CONDA_BIN" install -n "$ENV_NAME" -c conda-forge -y imageio=2.37 && IMAGEIO_OK=true
     fi
 fi
 $IMAGEIO_OK || note "Skipping imageio — the GIF component will be unavailable."

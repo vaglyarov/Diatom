@@ -14,25 +14,34 @@
 name: diatom
 channels:
   - conda-forge
+# Versions mirror the set Diatom was tested against on macOS — they have NOT
+# been verified on Windows, like everything else in this file, but pinning
+# still means a fresh install resolves to a known-consistent set rather than
+# whatever conda-forge happens to serve that day. conda reads "numpy=2.4" as
+# 2.4.*, so patch and security fixes still come through. install.ps1 creates
+# the environment from this file, so these pins are the ones Windows users
+# actually get. Keep in step with environment-mac.yml and install.sh.
 dependencies:
   - python=3.11
   # scientific core
-  - numpy
-  - scipy
-  - scikit-image
-  - trimesh
-  - pillow
-  - matplotlib
-  - pandas
+  - numpy=2.4
+  - scipy=1.17
+  - scikit-image=0.26
+  - trimesh=4.12
+  - pillow=12.3
+  - matplotlib=3.11
+  - pandas=3.0
   # trimesh's lazily-imported helpers - required, despite being "optional"
   # deps upstream: rtree backs mesh.contains() and closest_point(), which
   # voxelize every domain/support/load region; networkx backs fill_holes()
   # and the Laplacian smoothing used on export.
-  - rtree
-  - networkx
+  - rtree=1.4
+  - networkx=3.6
   # gif export (optional at runtime)
-  - imageio
+  - imageio=2.37
   - pip
   - pip:
-      # fast direct solver on Windows (optional; SciPy fallback exists)
-      - pypardiso
+      # Fast direct solver on Windows (optional; SciPy fallback exists).
+      # A major ceiling rather than a pin — pypardiso has never been
+      # installed or run here, so no version is known-good to name.
+      - pypardiso<1

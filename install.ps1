@@ -24,15 +24,33 @@ $EnvName    = "diatom"
 # without. Keep in sync with environment-win.yml. rtree and networkx are
 # trimesh's lazily-imported helpers: without them every import succeeds and
 # the first solve fails.
+#
+# Versions are pinned to the minor release Diatom was tested against, so a
+# fresh install a year from now resolves to what was actually verified.
+# conda reads "numpy=2.4" as 2.4.*, so patch and security updates still come
+# through; only the minor/major jumps that move APIs are held back. Keep these
+# in step with CORE_PAIRS in install.sh and the environment-*.yml files.
 $CorePkgs   = [ordered]@{
-    numpy = "numpy"; scipy = "scipy"; skimage = "scikit-image"
-    trimesh = "trimesh"; PIL = "pillow"; matplotlib = "matplotlib"
-    pandas = "pandas"; rtree = "rtree"; networkx = "networkx"
+    numpy = "numpy=2.4"; scipy = "scipy=1.17"; skimage = "scikit-image=0.26"
+    trimesh = "trimesh=4.12"; PIL = "pillow=12.3"; matplotlib = "matplotlib=3.11"
+    pandas = "pandas=3.0"; rtree = "rtree=1.4"; networkx = "networkx=3.6"
 }
 $ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ConfigDir  = Join-Path $env:USERPROFILE ".diatom"
 $ConfigFile = Join-Path $ConfigDir "config.json"
-$MiniforgeUrl = "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Windows-x86_64.exe"
+# Miniforge is pinned to an exact release and checked against a SHA-256 baked
+# in here, rather than tracking the moving "latest" URL. The hash lives in
+# version control on purpose: fetching it from the same server as the
+# installer would prove nothing, since anything able to swap the binary could
+# swap the checksum beside it. This value was verified against the digest
+# GitHub computes independently of the uploader.
+#
+# The cost of pinning is that this does not age on its own. To bump: pick a
+# release at https://github.com/conda-forge/miniforge/releases and update the
+# version and hash from the matching .sha256 file. Keep in step with install.sh.
+$MiniforgeVersion = "26.3.2-3"
+$MiniforgeUrl = "https://github.com/conda-forge/miniforge/releases/download/$MiniforgeVersion/Miniforge3-$MiniforgeVersion-Windows-x86_64.exe"
+$MiniforgeSha256 = "14a8635465b5190537ddad6286746ffebbc55a1ed2a7bb14a506595fe3191e1e"
 
 function Confirm-Step([string]$Prompt) {
     $a = Read-Host "$Prompt [Y/n]"
@@ -81,12 +99,33 @@ if ($CondaRoot) {
     if (-not (Confirm-Step "Install Miniforge?")) {
         throw "Cannot continue without conda. Install Miniforge or Miniconda, then re-run."
     }
-    $Installer = Join-Path $env:TEMP "Miniforge3-Installer.exe"
+    # A private temp dir, so this never writes to a name another user on the
+    # machine could have pre-created or redirected elsewhere.
+    $DlDir = Join-Path $env:TEMP ("diatom-" + [System.Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $DlDir -Force | Out-Null
+    $Installer = Join-Path $DlDir "Miniforge3-Installer.exe"
+
+    Write-Host "  Downloading Miniforge $MiniforgeVersion..."
     Invoke-WebRequest -Uri $MiniforgeUrl -OutFile $Installer
+
+    Write-Host "  Verifying the download..."
+    $ActualSha = (Get-FileHash -Path $Installer -Algorithm SHA256).Hash
+    if ($ActualSha -ne $MiniforgeSha256.ToUpper()) {
+        Remove-Item $DlDir -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host ""
+        Write-Host "  Expected: $($MiniforgeSha256.ToUpper())"
+        Write-Host "  Received: $ActualSha"
+        throw ("The Miniforge download does not match its expected checksum, so it was NOT run. " +
+               "This usually means the download was corrupted or interrupted - try again. " +
+               "If it keeps failing, do not force it: install Miniforge yourself from " +
+               "https://github.com/conda-forge/miniforge and re-run install.ps1.")
+    }
+    Write-Host "  Checksum verified."
+
     $CondaRoot = Join-Path $env:USERPROFILE "miniforge3"
     Start-Process -Wait -FilePath $Installer -ArgumentList `
         "/InstallationType=JustMe /RegisterPython=0 /S /D=$CondaRoot"
-    Remove-Item $Installer -ErrorAction SilentlyContinue
+    Remove-Item $DlDir -Recurse -Force -ErrorAction SilentlyContinue
     if (-not (Test-Path (Join-Path $CondaRoot "Scripts\conda.exe"))) {
         throw "Miniforge installation failed."
     }
