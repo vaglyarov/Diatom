@@ -2,14 +2,20 @@
 # ────────────────────────────────────────────────────────────────
 # Bundles everything machine-specific (where PyTopo3D lives, which
 # python runs it, where run folders go) into one JSON spec string.
-# Wire the `environment` output to the Diatom Solver AND the Diatom
-# Model component (the Model uses it for the voxel-preview subprocess).
+# Wire the `environment` output to the Diatom MODEL component - that is
+# the only connection needed. The Model uses it for its voxel-preview
+# subprocess and passes it along inside the model spec, so the Solver
+# receives it without a second wire.
+#
+# The Solver still has its own `environment` input and prefers it when
+# something is wired there, so definitions built against the older
+# two-wire layout keep working unchanged.
 #
 # Every input is optional: unconnected inputs are auto-detected /
 # defaulted, and the readout shows what was resolved. On a machine where
 # the auto-detection works you can drop this component entirely - the
-# Solver and Model fall back to the same detection when their
-# `environment` input is unwired.
+# Solver and Model fall back to the same detection when no environment
+# reaches them.
 #
 # INPUTS (add via ZUI zoom, rename each; type hint str, ITEM access):
 #   output_dir   str   Folder where run folders are created
@@ -22,8 +28,8 @@
 #                      topo_runner.py) [auto-detect]
 #
 # OUTPUTS:
-#   environment  str - connect to Diatom Solver `environment` and
-#                Diatom Model `environment`
+#   environment  str - connect to Diatom Model `environment`. The Solver
+#                picks it up from there; no second wire needed.
 # ────────────────────────────────────────────────────────────────
 
 import json

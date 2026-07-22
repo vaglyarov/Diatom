@@ -23,11 +23,13 @@
 #     `configure` spec (from the Diatom Configurator - all settings,
 #     with the Live Preview and GIF specs embedded inside it).
 #   • Machine config (output_dir, run_name, conda_env, python_path,
-#     project_dir) moved into the new Diatom Environment component -
-#     wire its `environment` output here. Left unwired, the same
-#     auto-detection kicks in.
+#     project_dir) moved into the new Diatom Environment component.
+#     Wire that to the Diatom MODEL, not here - the Model passes it
+#     along inside the model spec. The `environment` input below still
+#     works and takes priority when wired, so older two-wire
+#     definitions are unaffected. With neither, auto-detection kicks in.
 #   • The conditions preview (support crosses / load arrows / domain
-#     cloud + the voxelization readout) moved to the Diatom Model
+#     cell crosses + the voxelization readout) moved to the Diatom Model
 #     component - ITS preview toggle shows/hides the markers now.
 #   • New `reset` input (wire a Button): cancels any active run and
 #     wipes this component's cached result/state.
@@ -56,7 +58,10 @@
 #   run          bool, ITEM   Toggle: True starts a run, False cancels
 #   model        str,  ITEM   From Diatom Model (required)
 #   configure    str,  ITEM   From Diatom Configurator (optional → defaults)
-#   environment  str,  ITEM   From Diatom Environment (optional → auto)
+#   environment  str,  ITEM   Legacy override. Normally leave this
+#                             UNWIRED and wire Diatom Environment to the
+#                             Diatom Model instead - it arrives with the
+#                             model spec. Wired here, it wins.
 #
 # OUTPUTS - exactly these, IN THIS ORDER:
 #   status  - THIS IS THE BUILT-IN `out` PARAM, renamed to `status`
@@ -80,9 +85,11 @@
 #      `preview_mesh`, `objective_history`, `volume_history`; rename
 #      `result_spec` to `MODEL` and add a `data` output after it.
 #   4. Paste this script. Wire: Diatom Model `model` -> `model`,
-#      Diatom Configurator `settings` -> `configure`, Diatom
-#      Environment `environment` -> `environment`, Button -> `reset`,
+#      Diatom Configurator `settings` -> `configure`, Button -> `reset`,
 #      Toggle -> `run`, `MODEL` -> Diatom Result, `data` -> Diatom Data.
+#      Leave `environment` unwired - wire Diatom Environment to the
+#      Diatom Model instead. (Keep the input itself: the RunScript
+#      signature matches by position, so removing it breaks the order.)
 #   The input/output ORDER matters in SDK mode - if the component errors
 #   about the RunScript signature, check the order against the lists
 #   above.
@@ -635,6 +642,12 @@ def parse_model(spec_str):
             "nelx": int(data["nelx"]),
             "nely": int(data["nely"]),
             "nelz": int(data["nelz"]),
+            # The environment spec the Model carried through, so it only has
+            # to be wired once (to the Model) instead of here as well. May
+            # be absent: older model specs predate it, and the Model omits it
+            # when its own `environment` input is unwired. Consumers read
+            # this dict by explicit key, so carrying an extra one is inert.
+            "environment": data.get("environment"),
         }
     except Exception as e:
         return None, ("model is malformed (%s) - re-run the Diatom Model "
@@ -1255,12 +1268,28 @@ class MyComponent(Grasshopper.Kernel.GH_ScriptInstance):
             apply_input_hints(INPUT_HINTS)
             state, fresh = get_state()
 
-            env = parse_environment(environment, log)
             opts, opt_err = parse_settings(configure)
             if configure is None:
                 log("configure not connected - using defaults (live "
                     "preview and GIF off).")
             model_data, model_err = parse_model(model)
+
+            # Environment, in order of precedence:
+            #   1. this component's own `environment` input, when wired
+            #   2. the spec the Diatom Model carried through with the model
+            #   3. auto-detection (parse_environment's fallback)
+            #
+            # (1) beating (2) is what keeps files built against the old
+            # two-wire layout working unchanged. New files wire Environment
+            # to the Model only and arrive here via (2).
+            #
+            # parse_model must therefore run BEFORE this - it did not
+            # originally, and nothing between the two calls uses `env`.
+            env_spec = environment
+            if not (env_spec is not None and str(env_spec).strip()):
+                if model_data:
+                    env_spec = model_data.get("environment")
+            env = parse_environment(env_spec, log)
 
             was_running = state["phase"] == "running"
             rising_edge = bool(run) and not state["last_run"]

@@ -10,8 +10,8 @@
 #   • Conditions preview is ALWAYS ON: a fast subprocess (topo_runner.py
 #     in "preview" mode) voxelizes the scene exactly like a real run,
 #     then this component draws support crosses (red), load arrows
-#     (blue) and the domain cell cloud (gray) directly into the
-#     viewport. HIDE/SHOW THEM WITH THIS COMPONENT'S PREVIEW TOGGLE.
+#     (blue) and the domain cells as small gray crosses directly into
+#     the viewport. HIDE/SHOW THEM WITH THIS COMPONENT'S PREVIEW TOGGLE.
 #   • Markers are Vector-Display style: thin lines of CONSTANT PIXEL
 #     WIDTH no matter the zoom (screen-sized arrowheads on the load
 #     arrows), so they never melt into a blob when zoomed out.
@@ -22,6 +22,10 @@
 # Diatom Environment component to `environment` to control them; left
 # unwired, the same auto-detection the Environment component uses kicks
 # in (conda env "diatom", common project locations).
+#
+# Whatever arrives on `environment` is also passed along inside the model
+# spec, so the Solver gets it from here rather than needing its own wire
+# from the Environment component. Wire Environment ONCE, to this input.
 #
 # INPUTS - exactly these, IN THIS ORDER (add via ZUI zoom, rename each;
 # type hint + access as noted; the SDK-mode RunScript signature matches
@@ -63,6 +67,7 @@ COLOR_LOAD = System.Drawing.Color.FromArgb(0, 120, 255)
 COLOR_DOMAIN = System.Drawing.Color.FromArgb(125, 130, 135)
 ARROWHEAD_PX = 15     # screen-space arrowhead size (Vector-Display style)
 LINE_PX = 1           # constant line width in pixels
+DOMAIN_PX = 2         # screen-space radius of the domain cell crosses
 
 INPUT_HINTS = {
     "domain":      "Wire from a Diatom Domain component. Required.",
@@ -727,6 +732,19 @@ class MyComponent(Grasshopper.Kernel.GH_ScriptInstance):
                     "supports": support_regions,
                     "loads": load_regions,
                 }
+                # Carry the environment through to the Solver, so it only has
+                # to be wired ONCE - here - instead of to this component and
+                # the Solver separately. The Solver prefers its own
+                # `environment` input when one is wired, so files built
+                # against the old two-wire layout keep working.
+                #
+                # Deliberately the RAW spec string, not the parsed `env`: the
+                # Solver re-parses it with its own copy of parse_environment,
+                # which means preview and solve cannot end up disagreeing
+                # about the python path because one of them normalized it
+                # differently.
+                if environment:
+                    model["environment"] = environment
                 model_out = json.dumps(model)
 
                 corner = rg.BoundingBox(
@@ -807,8 +825,20 @@ class MyComponent(Grasshopper.Kernel.GH_ScriptInstance):
                 return
             cloud = mk.get("cloud")
             if cloud is not None and cloud.Count:
+                # Small crosses rather than filled dots: the domain cloud
+                # covers the whole design volume, so RoundSimple at radius 3
+                # read as a solid mass and hid the model inside it.
+                #
+                # These are point STYLES, not geometry. The support crosses
+                # above are real world-space lines, but there are at most
+                # 1500 of those against up to 20000 domain cells
+                # (topo_runner.py `cap=`) - building 3 lines each would put
+                # 60k lines through the display pipeline every redraw. A
+                # PointStyle costs exactly what the old dots cost. The
+                # trade-off is that these stay a constant size on screen
+                # instead of scaling with the model.
                 args.Display.DrawPoints(
-                    cloud, Rhino.Display.PointStyle.RoundSimple, 3,
+                    cloud, Rhino.Display.PointStyle.X, DOMAIN_PX,
                     COLOR_DOMAIN)
             crosses = mk.get("crosses")
             if crosses is not None and crosses.Count:
