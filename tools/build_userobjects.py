@@ -81,7 +81,9 @@ EXPOSURE_BY_RANK = {}  # 1->primary, 2->secondary, ...
 
 
 def _resolve_repo():
-    # Prefer the installer's config; fall back to this file's location, then a default.
+    # Prefer the installer's config, then this file's own location. There is
+    # deliberately no hardcoded fallback: a wrong guess would write .ghuser
+    # files into somebody else's folder.
     try:
         cfg = os.path.join(os.path.expanduser("~"), ".diatom", "config.json")
         if os.path.isfile(cfg):
@@ -101,8 +103,7 @@ def _resolve_repo():
     raise Exception(
         "Could not locate the Diatom folder. Run install.sh first (it records "
         "the location in ~/.diatom/config.json), or run this script from the "
-        "tools/ folder inside it."
-    )
+        "tools/ folder inside the repo.")
 
 
 def _exposure(rank):
