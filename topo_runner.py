@@ -1005,8 +1005,18 @@ def main(config_path, preview_mode=False, reexport_threshold=None):
         else:
             log.exception("Run failed")
             name = "status.json"
+        # A missing package reaches Grasshopper as a bare "No module named
+        # 'x'", which means nothing to a non-technical user. Several of
+        # trimesh's dependencies are imported lazily mid-solve, so this is
+        # the first place such a gap ever shows up - say what to do about it.
+        if isinstance(e, ModuleNotFoundError):
+            message = ("the Python package '%s' is missing from the solver "
+                       "environment. Re-run install.sh in the Diatom folder "
+                       "to repair it." % (e.name or e))
+        else:
+            message = str(e)
         with open(os.path.join(out_dir, name), "w") as f:
-            json.dump({"status": "error", "error": str(e)}, f, indent=2)
+            json.dump({"status": "error", "error": message}, f, indent=2)
         raise
 
 

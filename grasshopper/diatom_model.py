@@ -21,7 +21,7 @@
 # The preview subprocess needs a python + the PyTopo3D folder. Wire a
 # Diatom Environment component to `environment` to control them; left
 # unwired, the same auto-detection the Environment component uses kicks
-# in (conda env "pytopo3d", common project locations).
+# in (conda env "diatom", common project locations).
 #
 # INPUTS - exactly these, IN THIS ORDER (add via ZUI zoom, rename each;
 # type hint + access as noted; the SDK-mode RunScript signature matches
@@ -94,7 +94,7 @@ def clean_path(p):
 
 # ── environment (shared defaults with the Diatom Environment component) ─
 
-DEFAULT_CONDA_ENV = "pytopo3d"
+DEFAULT_CONDA_ENV = "diatom"
 
 
 def default_output_dir():

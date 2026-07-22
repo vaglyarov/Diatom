@@ -10,7 +10,7 @@
 #
 #  What it does (mirror of install.sh):
 #    1. Finds an existing conda, or downloads Miniforge (~90 MB).
-#    2. Creates the "pytopo3d" environment from environment-win.yml.
+#    2. Creates the "diatom" environment from environment-win.yml.
 #    3. Records locations in  %USERPROFILE%\.diatom\config.json.
 #    4. Runs an import self-test.
 #
@@ -19,7 +19,16 @@
 # ────────────────────────────────────────────────────────────────────
 $ErrorActionPreference = "Stop"
 
-$EnvName    = "pytopo3d"
+$EnvName    = "diatom"
+# Module name -> conda package name for everything the solver cannot run
+# without. Keep in sync with environment-win.yml. rtree and networkx are
+# trimesh's lazily-imported helpers: without them every import succeeds and
+# the first solve fails.
+$CorePkgs   = [ordered]@{
+    numpy = "numpy"; scipy = "scipy"; skimage = "scikit-image"
+    trimesh = "trimesh"; PIL = "pillow"; matplotlib = "matplotlib"
+    pandas = "pandas"; rtree = "rtree"; networkx = "networkx"
+}
 $ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ConfigDir  = Join-Path $env:USERPROFILE ".diatom"
 $ConfigFile = Join-Path $ConfigDir "config.json"
@@ -88,16 +97,54 @@ $CondaExe = Join-Path $CondaRoot "Scripts\conda.exe"
 
 # ── 2. create the solver environment ─────────────────────────────────
 $EnvPython = Join-Path $CondaRoot "envs\$EnvName\python.exe"
+
+# Is a package present? Checked without importing it, so a package whose
+# native libraries fail to load cannot abort the installer.
+function Test-Pkg([string]$Module) {
+    & $EnvPython -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('$Module') else 1)" 2>$null
+    return ($LASTEXITCODE -eq 0)
+}
+
+# Did *we* create this environment, or was one called "$EnvName" already
+# here? The uninstaller must only ever delete an environment Diatom made.
+# (v0.1.0 used the name "pytopo3d", which collides with upstream
+# PyTopo3D's own environment — hence "diatom".)
+$CreatedEnv = $false
+if ((Test-Path $ConfigFile) -and (Test-Path $EnvPython) -and
+    ((Get-Content $ConfigFile -Raw) -match '"created_env"\s*:\s*true')) {
+    $CreatedEnv = $true
+}
+
 if (-not (Test-Path $EnvPython)) {
     Write-Host ""
-    Write-Host "  Diatom requires: numpy, scipy, scikit-image, trimesh,"
-    Write-Host "  pillow, matplotlib, pandas, imageio, pypardiso"
+    Write-Host "  Diatom requires: $($CorePkgs.Values -join ', '), imageio, pypardiso"
     Write-Host "  (~1 GB on disk, from the conda-forge channel)."
     if (-not (Confirm-Step "Confirm the installation to proceed.")) {
         throw "Installation cancelled."
     }
     & $CondaExe env create -n $EnvName -f (Join-Path $ProjectDir "environment-win.yml")
     if (-not (Test-Path $EnvPython)) { throw "Environment creation failed." }
+    $CreatedEnv = $true
+} else {
+    # The environment may predate a Diatom update that added a package, so
+    # top it up rather than making the user rebuild ~1.5 GB.
+    Write-Host ""
+    Write-Host "  A '$EnvName' environment already exists."
+    $Missing = @($CorePkgs.Keys | Where-Object { -not (Test-Pkg $_) } |
+                 ForEach-Object { $CorePkgs[$_] })
+    if ($Missing.Count -gt 0) {
+        Write-Host "  It is missing packages Diatom now needs: $($Missing -join ', ')"
+        Write-Host "  Without them the install looks fine but the first solve fails."
+        Write-Host "  Only the missing packages are downloaded - nothing is rebuilt."
+        if (-not (Confirm-Step "Install them now?")) {
+            throw "Those packages are required - installation cancelled."
+        }
+        & $CondaExe install -n $EnvName -c conda-forge -y @Missing
+        if ($LASTEXITCODE -ne 0) { throw "Could not install the missing packages." }
+        Write-Host "  Environment repaired."
+    } else {
+        Write-Host "  All required packages are present."
+    }
 }
 
 # ── 3. record locations for the Grasshopper components ───────────────
@@ -106,6 +153,7 @@ New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
     project_dir         = $ProjectDir
     python_path         = $EnvPython
     installed_miniforge = $InstalledMiniforge
+    created_env         = $CreatedEnv
     conda_root          = $CondaRoot
 } | ConvertTo-Json | Set-Content -Path $ConfigFile -Encoding UTF8
 Write-Host "  Wrote $ConfigFile"
@@ -135,16 +183,13 @@ if ((Test-Path $UoSrc) -and (Get-ChildItem -Path $UoSrc -Filter *.ghuser -ErrorA
 }
 
 # ── 5. self-test ─────────────────────────────────────────────────────
+# Not just imports: tools/selftest.py voxelizes a small test model through
+# the real solver pipeline, so an environment that imports cleanly but
+# cannot actually solve is caught here rather than by the first user run.
 Write-Host ""
-Write-Host "  Running a self-test..."
+Write-Host "  Running a self-test on a small test model..."
 $env:DIATOM_DIR = $ProjectDir
-& $EnvPython -c @"
-import sys, os
-sys.path.insert(0, os.environ['DIATOM_DIR'])
-import numpy, scipy, trimesh, skimage, matplotlib
-import pytopo3d.core.optimizer
-print('   core packages + solver import cleanly')
-"@
+& $EnvPython (Join-Path $ProjectDir "tools\selftest.py")
 if ($LASTEXITCODE -ne 0) { throw "Self-test failed - scroll up for the error." }
 
 Write-Host ""

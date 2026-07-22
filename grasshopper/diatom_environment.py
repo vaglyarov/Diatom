@@ -15,7 +15,7 @@
 #   output_dir   str   Folder where run folders are created
 #                      [~/Diatom_runs]
 #   run_name     str   Subfolder name for a run [gh_run]
-#   conda_env    str   Conda env with the solver packages [pytopo3d]
+#   conda_env    str   Conda env with the solver packages [diatom]
 #   python_path  str   Full path to a python executable - overrides the
 #                      conda lookup [auto-detect]
 #   project_dir  str   Path to the PyTopo3D folder (contains
@@ -31,7 +31,7 @@ import os
 
 SPEC_NAME = "diatom_environment"
 
-DEFAULT_CONDA_ENV = "pytopo3d"
+DEFAULT_CONDA_ENV = "diatom"
 
 # Tooltips for the input params (hover text; defaults in brackets).
 # Applied on every run, so a rebuilt component picks them up automatically.
@@ -39,7 +39,7 @@ INPUT_HINTS = {
     "output_dir":  "Folder where run folders are created. [~/Diatom_runs]",
     "run_name":    "Subfolder name for a run. [gh_run]",
     "conda_env":   "Name of the conda environment with the solver "
-                   "packages. [pytopo3d]",
+                   "packages. [diatom]",
     "python_path": "Full path to a python executable with the solver "
                    "packages - overrides the conda lookup. [auto-detect]",
     "project_dir": "Path to the PyTopo3D folder (contains topo_runner.py). "

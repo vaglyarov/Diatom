@@ -38,7 +38,12 @@ optimized into an arch bridge over 30 iterations.*
    The installer talks you through everything with simple yes/no
    questions: it sets up a Python environment manager (Miniforge, if
    you don't already have one), installs the solver packages group by
-   group, and finishes with a self-test.
+   group, and finishes by running a real trial optimization — so if
+   anything is missing you find out now, not on your first design.
+
+   It doubles as the repair tool: run `bash install.sh` again at any
+   time and it tops up whatever an existing installation is missing,
+   without re-downloading the parts you already have.
 
    *Cautious? Good instinct.* `install.sh` is a plain text file — open
    it in any editor and read exactly what it does before running it,
@@ -148,7 +153,7 @@ If you'd rather run every step yourself:
    ```json
    {
      "project_dir": "/full/path/to/your/Diatom/folder",
-     "python_path": "/full/path/to/miniforge3/envs/pytopo3d/bin/python",
+     "python_path": "/full/path/to/miniforge3/envs/diatom/bin/python",
      "installed_miniforge": false
    }
    ```

@@ -11,7 +11,7 @@
 # PyTopo3D prefers — it replaces the torch solver used on Apple Silicon.
 # If pypardiso fails to install, remove it below; Diatom falls back to
 # the slower SciPy solver automatically.
-name: pytopo3d
+name: diatom
 channels:
   - conda-forge
 dependencies:
@@ -24,6 +24,12 @@ dependencies:
   - pillow
   - matplotlib
   - pandas
+  # trimesh's lazily-imported helpers - required, despite being "optional"
+  # deps upstream: rtree backs mesh.contains() and closest_point(), which
+  # voxelize every domain/support/load region; networkx backs fill_holes()
+  # and the Laplacian smoothing used on export.
+  - rtree
+  - networkx
   # gif export (optional at runtime)
   - imageio
   - pip

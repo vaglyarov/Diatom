@@ -11,7 +11,9 @@
 #    SciPy automatically.
 #  - imageio is only needed for the GIF-export component.
 #  - No pypardiso/cupy here: neither installs on Apple Silicon.
-name: pytopo3d
+#  - rtree and networkx look optional but are NOT: trimesh imports them
+#    lazily, so a missing one only blows up mid-solve. See below.
+name: diatom
 channels:
   - conda-forge
 dependencies:
@@ -24,6 +26,12 @@ dependencies:
   - pillow
   - matplotlib
   - pandas
+  # trimesh's lazily-imported helpers - required, despite being "optional"
+  # deps upstream: rtree backs mesh.contains() and closest_point(), which
+  # voxelize every domain/support/load region; networkx backs fill_holes()
+  # and the Laplacian smoothing used on export.
+  - rtree
+  - networkx
   # gif export (optional at runtime)
   - imageio
   - pip
