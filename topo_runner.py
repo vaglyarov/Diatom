@@ -547,13 +547,17 @@ def save_iteration_gif(history, out_path, nelz, fps=8):
 
 
 def save_isometric_gif(history, out_path, disp_thres=0.5, fps=8,
-                       loads_mask=None, support_mask=None, max_frames=60):
+                       loads_mask=None, support_mask=None, void_mask=None,
+                       max_frames=60):
     """
     Save animated GIF of density evolution as isometric 3D voxel views,
-    reusing pytopo3d's create_frame (Poly3DCollection rendering). Loads
-    are overlaid in blue, supports in red. Rendering cost grows with the
-    number of solid voxels per frame, so history is strided down to at
-    most max_frames frames (the last frame is always included).
+    reusing pytopo3d's create_frame (Poly3DCollection rendering). Loads,
+    supports and voids are overlaid in the Diatom brand colours (see
+    pytopo3d.visualization.animation); cells forced solid need no overlay
+    because they sit at density 1.0 and render as part of the design.
+    Rendering cost grows with the number of solid voxels per frame, so
+    history is strided down to at most max_frames frames (the last frame is
+    always included).
     """
     from pytopo3d.visualization.animation import create_frame
     plt = _plt()
@@ -576,6 +580,11 @@ def save_isometric_gif(history, out_path, disp_thres=0.5, fps=8,
                  if loads_mask is not None and loads_mask.any() else None)
     constr_arr = (support_mask.astype(float)
                   if support_mask is not None and support_mask.any() else None)
+    # Only the user's keep-empty regions - NOT the optimizer's obstacle_mask,
+    # which also covers everything outside the domain and would paint the
+    # whole bounding box.
+    void_arr = (void_mask.astype(float)
+                if void_mask is not None and void_mask.any() else None)
 
     frames = []
     t0 = time.time()
@@ -584,6 +593,7 @@ def save_isometric_gif(history, out_path, disp_thres=0.5, fps=8,
         compliance = compliance_history[idx] if iter_history[idx] > 0 else None
         fig = create_frame(
             density_history[idx],
+            obstacle_mask=void_arr,
             loads_array=loads_arr,
             constraints_array=constr_arr,
             disp_thres=disp_thres,
@@ -710,9 +720,59 @@ def reexport(cfg, out_dir, threshold):
 
 # ── main ───────────────────────────────────────────────────────────────────
 
-def run(cfg, out_dir):
-    log.info(f"Config: {json.dumps(cfg, indent=2)}")
+def resolve_rmin(rmin_units, rmin_voxels, elem_size):
+    """Filter radius in VOXELS, which is what build_filter() wants.
 
+    `rmin_units` (model units) is the resolution-independent way to say it:
+    the filter radius sets the minimum member size, so leaving it in voxels
+    means refining the grid silently shrinks it and the optimizer answers a
+    different question - finer members, different topology, not the same
+    shape better resolved. Measured on a real model, halving the voxel size
+    with rmin fixed at 1.5 voxels raised surface area 9% and nearly tripled
+    the number of holes; holding the radius at 2.25 model units instead put
+    the surface area back where the coarse run had it.
+
+    Falls back to the legacy voxel radius when `rmin_units` is absent or
+    non-positive, so v1 configs behave exactly as before.
+    """
+    cell = float(np.mean(elem_size))
+    try:
+        units = float(rmin_units)
+    except (TypeError, ValueError):
+        units = 0.0
+    if units <= 0.0:
+        vox = float(rmin_voxels)
+        log.info("Filter radius: %.4g voxels = %.4g model units (legacy "
+                 "voxel-based rmin)" % (vox, vox * cell))
+        return vox
+
+    vox = units / cell
+    log.info("Filter radius: %.4g model units = %.4g voxels (cell %.4g)"
+             % (units, vox, cell))
+    if vox <= 1.0:
+        log.warning(
+            "rmin %.4g model units is under one voxel (%.4g) - the smoothing "
+            "filter is effectively OFF and thin, checkerboard-like features "
+            "will appear. Raise rmin or lower the voxel size." % (units, cell))
+    elif vox > 12.0:
+        log.warning(
+            "rmin %.4g model units is %.4g voxels - a very wide filter. "
+            "Building it is slow and the result will be heavily smoothed."
+            % (units, vox))
+    return vox
+
+
+def install_fast_solver():
+    """Patch the fastest available linear solver into pytopo3d.
+
+    Extracted from run() so tools/selftest.py can install the exact solver a
+    real solve would use and check its arithmetic directly. A wrong-but-
+    finite answer here is the nastiest failure mode Diatom has: the run
+    completes, the mesh looks plausible, and the structure is simply not the
+    optimum - so it is worth being able to test in isolation.
+
+    Returns the name of the solver that was installed.
+    """
     # ── pick the fastest available linear solver ──────────────────────
     # Benchmarked 2026-07-06 on M2 Pro, real stiffness systems
     # (40x20x20 → 52,920 dof / 60x30x30 → 172,980 dof), s per solve:
@@ -794,6 +854,12 @@ def run(cfg, out_dir):
             solver_mod.solvers["cpu"]      = _scipy_cg_solver
             solver_mod.solvers["cpu_name"] = "SciPy CG + Jacobi (iterative)"
     log.info(f"Solver: {solver_mod.solvers['cpu_name']}")
+    return solver_mod.solvers["cpu_name"]
+
+
+def run(cfg, out_dir):
+    log.info(f"Config: {json.dumps(cfg, indent=2)}")
+    install_fast_solver()
 
     # Parameters
     nelx      = int(cfg["nelx"])
@@ -801,6 +867,11 @@ def run(cfg, out_dir):
     nelz      = int(cfg["nelz"])
     volfrac   = float(cfg["volfrac"])
     penal     = float(cfg.get("penal", 3.0))
+    # rmin arrives EITHER as a physical minimum-member-size in model units
+    # ("rmin_units", current Configurator) or as a legacy radius in voxels
+    # ("rmin", v1 configs). Resolved to voxels once the cell size is known,
+    # further down - see resolve_rmin().
+    rmin_units = cfg.get("rmin_units")
     rmin      = float(cfg.get("rmin", 1.5))
     maxloop   = int(cfg.get("maxloop", 200))
     tolx      = float(cfg.get("tolx", 0.01))
@@ -829,6 +900,7 @@ def run(cfg, out_dir):
     masks = build_masks(cfg, out_dir)
     centers = masks["centers"]
     elem_size = masks["elem_size"]
+    rmin = resolve_rmin(rmin_units, rmin, elem_size)
     coord_info = masks["coord_info"]
     obstacle_mask = ~masks["domain_mask"] | masks["void_mask"]
     solid_mask = masks["solid_mask"]
@@ -906,6 +978,7 @@ def run(cfg, out_dir):
 
     from pytopo3d.core.optimizer import top3d
 
+    opt_stats = {}
     result = top3d(
         nelx=nelx, nely=nely, nelz=nelz,
         volfrac=volfrac, penal=penal, rmin=rmin,
@@ -919,10 +992,37 @@ def run(cfg, out_dir):
         save_history=save_gif,
         history_frequency=gif_freq,
         iter_callback=preview_cb,
+        stats=opt_stats,
+        tol_topology=float(cfg.get("tol_topology", 2e-4)),
     )
 
     t1 = time.time()
     log.info(f"Optimization complete in {t1-t0:.1f}s")
+    reason = opt_stats.get("stop_reason")
+    if reason == "tolx":
+        log.info("Converged after %d iterations (change %.4g <= tolx %.4g)."
+                 % (opt_stats["iterations"], opt_stats["final_change"],
+                    opt_stats["tolx"]))
+    elif reason == "topology":
+        log.info("Settled after %d iterations: only %.4g of the material "
+                 "moved on the last iteration (<= %.4g). (change %.4g never "
+                 "reached tolx %.4g, which is normal on fine grids - it is a "
+                 "max over single cells, so a few flickering ones hold it up "
+                 "long after the design stops moving.)"
+                 % (opt_stats["iterations"],
+                    opt_stats["final_topology_change"],
+                    opt_stats["tol_topology"], opt_stats["final_change"],
+                    opt_stats["tolx"]))
+    else:
+        # A truncated run leaves the design part-way to its final shape:
+        # smoother, fatter and with less branching than the converged one.
+        # Finer grids need MORE iterations, not just more time per iteration.
+        log.warning(
+            "NOT CONVERGED: stopped at maxloop %d with change %.4g (> tolx "
+            "%.4g). Raise maxloop for a settled design."
+            % (opt_stats.get("maxloop", maxloop),
+               opt_stats.get("final_change", float("nan")),
+               opt_stats.get("tolx", tolx)))
 
     if save_gif:
         xPhys, history = result
@@ -959,7 +1059,8 @@ def run(cfg, out_dir):
         else:
             save_isometric_gif(history, gif_path, disp_thres=threshold,
                                fps=gif_fps, loads_mask=load_mask_3d,
-                               support_mask=support_mask_3d)
+                               support_mask=support_mask_3d,
+                               void_mask=masks["void_mask"])
 
     # Write a status file so Grasshopper knows we're done
     status = {
@@ -970,6 +1071,7 @@ def run(cfg, out_dir):
         "npy": npy_path,
         "density": density_path,
         "run_time_seconds": round(t1 - t0, 1),
+        "convergence": opt_stats,
     }
     status_path = os.path.join(out_dir, "status.json")
     with open(status_path, "w") as f:

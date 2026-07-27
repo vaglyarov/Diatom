@@ -15,7 +15,8 @@
 #   live_preview   str    From Diatom Live Preview      (default off)
 #   volfrac        float  Volume fraction               (default 0.3)
 #   penal          float  SIMP penalty                  (default 3.0)
-#   rmin           float  Filter radius in voxels       (default 1.5)
+#   rmin           float  Minimum member size in MODEL UNITS; 0 = auto
+#                         (1.5 voxels, the old default)  (default 0)
 #   maxloop        int    Max iterations                (default 200)
 #   tolx           float  Convergence tolerance         (default 0.01)
 #   iso_threshold  float  STL isosurface threshold      (default 0.5)
@@ -44,6 +45,9 @@ import json
 
 SPEC_NAME = "diatom_settings"
 
+# Below this many iterations, warn that the run will probably be truncated.
+LOW_MAXLOOP = 150
+
 # Tooltips for the input params (hover text; defaults in brackets).
 # Applied on every run, so a rebuilt component picks them up automatically.
 INPUT_HINTS = {
@@ -52,11 +56,19 @@ INPUT_HINTS = {
     "volfrac":        "Volume fraction - share of the domain filled with "
                       "material, 0-1. [0.3]",
     "penal":          "SIMP penalization power. [3.0]",
-    "rmin":           "Smoothing filter radius in voxels, not model units. "
-                      "Values of 1 or below switch the filter off. [1.5]",
-    "maxloop":        "Maximum optimization iterations. [200]",
-    "tolx":           "Convergence tolerance - stop when the design changes "
-                      "less than this. [0.01]",
+    "rmin":           "Minimum member size, in MODEL UNITS (e.g. 3 = no "
+                      "feature thinner than ~3 mm in a mm file). Keeps the "
+                      "same structure when you change the voxel size. "
+                      "0 = auto (1.5 voxels, so it follows the grid). [0]",
+    "maxloop":        "Maximum optimization iterations. A run that hits "
+                      "this limit stops mid-flight: smoother, fatter and "
+                      "less branched than its settled shape. Finer grids "
+                      "need MORE iterations, not just more time each. "
+                      "[200]",
+    "tolx":           "Classic convergence tolerance - stop when the LARGEST "
+                      "density move of any single cell falls below this. On "
+                      "fine grids it rarely fires; the solver also stops "
+                      "once the design as a whole settles. [0.01]",
     "iso_threshold":  "Density threshold for the result mesh surface, "
                       "0-1. [0.5]",
     "remove_islands": "Remove floating material not connected to the main "
@@ -156,7 +168,10 @@ try:
         "version": 1,
         "volfrac": float(val("volfrac", 0.3)),
         "penal": float(val("penal", 3.0)),
-        "rmin": float(val("rmin", 1.5)),
+        # Physical minimum member size. The runner divides it by the cell
+        # size to get the filter radius in voxels; 0 means "auto", which
+        # falls back to the legacy 1.5-voxels-whatever-that-is-in-real-life.
+        "rmin_units": float(val("rmin", 0.0)),
         "maxloop": int(val("maxloop", 200)),
         "tolx": float(val("tolx", 0.01)),
         "iso_threshold": float(val("iso_threshold", 0.5)),
@@ -166,18 +181,38 @@ try:
         "live_preview": pv,
         "gif": gif,
     }
-    if options["rmin"] <= 1.0:
+    # Measured on a 40x22x30 real model: the design settles around iteration
+    # 260. A low maxloop is the usual reason a finer grid comes back LESS
+    # branched than a coarse one - the design never got there. maxloop is a
+    # safety net, not a target: the solver stops on its own once the design
+    # settles, so setting this generously costs nothing.
+    if options["maxloop"] < LOW_MAXLOOP:
         add_warning(
-            "rmin = %.3g voxels: at 1.0 or below the smoothing filter is "
-            "OFF and thin, checkerboard-like features appear. rmin is "
-            "measured in voxels (grid cells), not model units - 1.5 to 3 "
-            "is typical." % options["rmin"]
+            "maxloop = %d is low: most models need a few hundred iterations "
+            "to settle, and finer grids need more than coarse ones. A run "
+            "that stops at maxloop is caught mid-way - smoother and fatter "
+            "than its final shape. The solver stops by itself once the "
+            "design settles, so maxloop can safely be set high; it reports "
+            "which rule ended the run." % options["maxloop"]
+        )
+    # Whether rmin is sane depends on the voxel size, which lives on the
+    # Diatom Model, not here - so the real check happens in the runner
+    # (resolve_rmin) and is reported in the solver status.
+    if options["rmin_units"] <= 0.0:
+        add_warning(
+            "rmin = 0 (auto): the filter radius follows the grid at 1.5 "
+            "voxels, so changing the voxel size also changes the structure "
+            "you get, not just how finely it is resolved. Set rmin to a "
+            "minimum member size in model units for results that hold their "
+            "shape across resolutions."
         )
 
     settings = json.dumps(options)
 
     log("settings ready:")
-    for k in ("volfrac", "penal", "rmin", "maxloop", "tolx",
+    log("  rmin = %s" % ("auto (1.5 voxels)" if options["rmin_units"] <= 0
+                         else "%.4g model units" % options["rmin_units"]))
+    for k in ("volfrac", "penal", "maxloop", "tolx",
               "iso_threshold", "remove_islands", "symmetry", "bake"):
         log("  %s = %s" % (k, options[k]))
     log("  live preview = %s"

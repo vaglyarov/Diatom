@@ -7,16 +7,20 @@
 #   • The grid is derived HERE, once: nel_i = max(1, round(bbox_i /
 #     voxel_size)). The readout on this component always matches the grid
 #     the solver actually runs.
-#   • Conditions preview is ALWAYS ON: a fast subprocess (topo_runner.py
-#     in "preview" mode) voxelizes the scene exactly like a real run,
-#     then this component draws support crosses (red), load arrows
-#     (blue) and the domain cells as small gray crosses directly into
-#     the viewport. HIDE/SHOW THEM WITH THIS COMPONENT'S PREVIEW TOGGLE.
+#   • Conditions preview is ON DEMAND: press the `voxelize` Button and a
+#     short-lived subprocess (topo_runner.py in "preview" mode) voxelizes
+#     the scene exactly like a real run, then this component draws support
+#     crosses, load arrows and the domain cells directly into the viewport.
+#     HIDE/SHOW THEM WITH THIS COMPONENT'S PREVIEW TOGGLE.
+#     Nothing runs in the background between presses: voxelizing needs a
+#     full numpy/scipy/trimesh interpreter (~300 MB), so firing it on every
+#     edit would compete with the solver for memory and cores. One press,
+#     one process, and it exits as soon as the report is written.
 #   • Markers are Vector-Display style: thin lines of CONSTANT PIXEL
 #     WIDTH no matter the zoom (screen-sized arrowheads on the load
 #     arrows), so they never melt into a blob when zoomed out.
 #   • Stale markers are never drawn: when the setup changes, the old
-#     markers vanish and the new ones appear a few seconds later.
+#     markers vanish and the readout asks for a fresh press.
 #
 # The preview subprocess needs a python + the PyTopo3D folder. Wire a
 # Diatom Environment component to `environment` to control them; left
@@ -36,6 +40,8 @@
 #   voxel_size   float, ITEM  Grid cell size in Rhino model units - wire
 #                             a slider (required)
 #   environment  str, ITEM    From Diatom Environment (optional → auto)
+#   voxelize     bool, ITEM   Button: voxelize the scene once and draw the
+#                             condition markers (optional → never voxelizes)
 #
 # OUTPUTS - exactly these, IN THIS ORDER:
 #   info          - THIS IS THE BUILT-IN `out` PARAM, renamed to `info`
@@ -61,12 +67,15 @@ SPEC_NAME = "diatom_model"
 # Grids beyond this many cells make the solve crawl (CPU FEA)
 CELL_WARN_LIMIT = 300000
 
-# Marker colors (match the old solver-drawn markers)
-COLOR_SUPPORT = System.Drawing.Color.FromArgb(225, 60, 50)
-COLOR_LOAD = System.Drawing.Color.FromArgb(0, 120, 255)
+# Marker colors - the Diatom brand palette, matching the iteration GIF
+# (see pytopo3d/visualization/animation.py) so the two views agree.
+COLOR_SUPPORT = System.Drawing.Color.FromArgb(248, 85, 73)    # #F85549
+COLOR_LOAD = System.Drawing.Color.FromArgb(101, 128, 225)     # #6580E1
 COLOR_DOMAIN = System.Drawing.Color.FromArgb(125, 130, 135)
+COLOR_VOXEL = System.Drawing.Color.FromArgb(80, 198, 152)     # #50C598
 ARROWHEAD_PX = 15     # screen-space arrowhead size (Vector-Display style)
 LINE_PX = 1           # constant line width in pixels
+VOXEL_PX = 2          # sample-voxel cube edge width in pixels
 DOMAIN_PX = 2         # screen-space radius of the domain cell crosses
 
 INPUT_HINTS = {
@@ -78,6 +87,9 @@ INPUT_HINTS = {
                    "solve. Required.",
     "environment": "Wire from a Diatom Environment component (python + "
                    "paths for the voxel preview). [auto-detect]",
+    "voxelize":    "Wire a Button: voxelizes the scene once and draws the "
+                   "condition markers. Nothing runs between presses, so "
+                   "the solver keeps the memory to itself.",
 }
 
 
@@ -395,7 +407,7 @@ def export_preview_scene(pv_dir, model):
 
 # ── sticky state + scheduling ───────────────────────────────────────────
 
-STATE_VERSION = 1
+STATE_VERSION = 2  # bump when the state dict shape changes
 
 
 def _state_key():
@@ -415,6 +427,7 @@ def get_state():
             "pv_current_sig": None,  # signature of what is wired right now
             "pv_info": "",         # cached voxelization readout
             "pv_markers": None,    # cached marker wires (lines + points)
+            "last_voxelize": False,  # previous value of the `voxelize` button
         }
         sc.sticky[_state_key()] = st
     return st
@@ -609,27 +622,40 @@ def harvest_preview(state):
     state["pv_sig"] = state["pv_proc_sig"]
 
 
-def handle_preview(state, sig, model, env):
-    """Conditions-preview state machine - always on, runs on every
-    solution pass. Returns (voxel_info_text, wants_recheck)."""
+PRESS_HINT = "Press the voxelize button to see the conditions markers."
+
+
+def handle_preview(state, sig, model, env, vox_edge):
+    """Conditions-preview state machine. A voxelization starts ONLY on a
+    rising edge of the `voxelize` button - between presses this component
+    owns no subprocess at all, so the solver keeps the machine's memory
+    and cores to itself. Returns (voxel_info_text, wants_recheck)."""
     state["pv_current_sig"] = sig
 
     if state["pv_proc"] is not None:
         if state["pv_proc"].poll() is None:
-            if state["pv_proc_sig"] == sig:
+            if state["pv_proc_sig"] == sig and not vox_edge:
                 return "voxelizing preview...", True
-            # the setup changed mid-voxelization - drop that run, restart
+            # the setup changed (or the button was pressed again)
+            # mid-voxelization - drop that run so the restart below wins
             _pv_cleanup_proc(state, kill=True)
         else:
             harvest_preview(state)
 
-    if state["pv_sig"] == sig and state["pv_info"]:
-        return state["pv_info"], False
+    if not vox_edge:
+        if state["pv_sig"] == sig and state["pv_info"]:
+            return state["pv_info"], False
+        if state["pv_info"]:
+            # markers for an older setup are already blanked by the
+            # freshness gate in RunScript - say why the viewport is empty
+            return "conditions changed. " + PRESS_HINT, False
+        return PRESS_HINT, False
 
     err = start_preview(state, sig, model, env)
     if err:
-        # remember the failure for THIS signature so it doesn't relaunch
-        # every pass; a spec change makes it try again
+        # stamp the failure against THIS signature so it stays on screen
+        # between presses instead of reverting to the "press me" hint;
+        # pressing again always retries, since the edge is what launches
         state["pv_sig"] = sig
         state["pv_info"] = err
         state["pv_markers"] = None
@@ -648,15 +674,17 @@ def log(msg):
 
 class MyComponent(Grasshopper.Kernel.GH_ScriptInstance):
 
-    def RunScript(self, domain, supports, loads, voxel_size, environment):
+    def RunScript(self, domain, supports, loads, voxel_size, environment,
+                  voxelize):
         globals()["_messages"] = []
 
         model_out = None
         sample_voxel = None
         info_lines = []
-        # blank the drawn markers up front: if this pass errors early we
+        # blank the drawn geometry up front: if this pass errors early we
         # show nothing rather than last frame's (possibly stale) markers
         self._draw_markers = None
+        self._draw_sample_voxel = None
         # Pin OUR component for the draw-time visibility gate: `ghenv` is
         # only guaranteed to point at this component while RunScript is
         # executing, not later inside the viewport draw callbacks - and a
@@ -671,6 +699,13 @@ class MyComponent(Grasshopper.Kernel.GH_ScriptInstance):
             apply_input_hints(INPUT_HINTS)
             state = get_state()
             env = parse_environment(environment, log)
+
+            # Rising edge only: a GH Button falls back to False on the next
+            # solution by itself, and the recheck loop re-runs this script
+            # while a voxelization is in flight - without the edge test that
+            # would look like a fresh press every 1.2 s.
+            vox_edge = bool(voxelize) and not state["last_voxelize"]
+            state["last_voxelize"] = bool(voxelize)
 
             errors = []
             dom, dom_err = parse_domain_spec(domain)
@@ -768,7 +803,8 @@ class MyComponent(Grasshopper.Kernel.GH_ScriptInstance):
                     env["python"], env["project_dir"],
                     env["output_dir"], str(env["run_name"]),
                 ]))
-                pv_info, pv_recheck = handle_preview(state, sig, model, env)
+                pv_info, pv_recheck = handle_preview(state, sig, model, env,
+                                                     vox_edge)
                 if pv_recheck:
                     schedule_recheck(1200)
                 info_lines.append(pv_info)
@@ -785,6 +821,11 @@ class MyComponent(Grasshopper.Kernel.GH_ScriptInstance):
             else:
                 self._draw_markers = None
 
+            # The sample voxel is NOT gated on the preview: it is derived
+            # from the grid alone, so it stays on screen while the markers
+            # wait for a press and gives the voxel-size slider live feedback.
+            self._draw_sample_voxel = sample_voxel
+
         except Exception as e:
             import traceback
             log("SCRIPT ERROR: %s\n%s" % (e, traceback.format_exc()))
@@ -793,12 +834,18 @@ class MyComponent(Grasshopper.Kernel.GH_ScriptInstance):
         print("\n".join(info_lines + _messages))
         return (model_out, sample_voxel)
 
-    # ── viewport drawing (conditions markers) ───────────────────────────
+    # ── viewport drawing (markers + sample voxel) ───────────────────────
     # Called by the Grasshopper preview pipeline every frame. Rhino 8
     # script components invoke these overrides even when the component's
     # preview toggle is OFF, so we gate on the live Hidden/Locked state
     # ourselves - that is what makes THIS component's preview toggle
-    # show/hide the markers. Never raise here: a failing draw handler can
+    # show/hide the markers.
+    #
+    # NOTE: defining DrawViewportWires REPLACES Grasshopper's default
+    # output-geometry wire pass for this component, which is why the
+    # `sample_voxel` Box output silently stopped drawing when the markers
+    # were added. Anything that should appear in the viewport has to be
+    # drawn here explicitly. Never raise here: a failing draw handler can
     # take the whole viewport down. `_hidden()` fails OPEN (draws) so a
     # quirk never leaves the conditions invisible while the component is
     # shown.
@@ -816,10 +863,39 @@ class MyComponent(Grasshopper.Kernel.GH_ScriptInstance):
         except Exception:
             return False
 
+    def get_ClippingBox(self):
+        # Feeds GH's preview census and zoom-extents. Defining
+        # DrawViewportWires REPLACES Grasshopper's default output-geometry
+        # pass, so the `sample_voxel` Box output no longer contributes its
+        # own bounds - report them here instead. Must be the METHOD form:
+        # pythonnet ignores property overrides (same reason as the note in
+        # diatom_solver.py).
+        box = rg.BoundingBox.Empty
+        try:
+            if self._hidden():
+                return box
+            sv = getattr(self, "_draw_sample_voxel", None)
+            if sv is not None:
+                box = sv.BoundingBox
+            mk = getattr(self, "_draw_markers", None)
+            cloud = mk.get("cloud") if mk else None
+            if cloud is not None and cloud.Count:
+                cbox = rg.BoundingBox(cloud)
+                box = cbox if not box.IsValid else rg.BoundingBox.Union(box,
+                                                                       cbox)
+        except Exception:
+            pass
+        return box
+
     def DrawViewportWires(self, args):
         try:
             if self._hidden():
                 return
+            # Drawn before the early-out below: the resolution cue should be
+            # visible whether or not the conditions have been voxelized yet.
+            sv = getattr(self, "_draw_sample_voxel", None)
+            if sv is not None:
+                args.Display.DrawBox(sv, COLOR_VOXEL, VOXEL_PX)
             mk = getattr(self, "_draw_markers", None)
             if not mk:
                 return

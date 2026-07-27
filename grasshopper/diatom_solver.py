@@ -121,7 +121,10 @@ import scriptcontext as sc
 PV_OFF = {"enabled": False, "frequency": 10}
 GIF_OFF = {"enabled": False, "frequency": 5, "style": "isometric", "fps": 8}
 OPTION_DEFAULTS = {
-    "volfrac": 0.3, "penal": 3.0, "rmin": 1.5,
+    # rmin_units = minimum member size in MODEL UNITS; 0 = auto, which the
+    # runner resolves to the legacy 1.5 voxels. `rmin` is kept so settings
+    # specs written by an older Configurator still carry their voxel radius.
+    "volfrac": 0.3, "penal": 3.0, "rmin_units": 0.0, "rmin": 1.5,
     "maxloop": 200, "tolx": 0.01,
     "iso_threshold": 0.5, "remove_islands": True,
     "symmetry": "",
@@ -326,7 +329,7 @@ def parse_environment(spec_str, log):
     return env
 
 
-STATE_VERSION = 15  # bump when the script changes; stale cached state is discarded
+STATE_VERSION = 16  # bump when the script changes; stale cached state is discarded
 
 
 def _state_key():
@@ -346,6 +349,7 @@ def _blank_state():
         "maxloop": 0,
         "result_spec": None,   # JSON handle for the Diatom Result component
         "summary": "",
+        "convergence": "",     # how the finished run's loop ended (one line)
         "last_run": False,     # previous value of the `run` input
         "last_reset": False,   # previous value of the `reset` input
         # live preview + convergence (updated while running)
@@ -659,6 +663,34 @@ def parse_model(spec_str):
     return out, None
 
 
+def convergence_text(conv):
+    """One line on how the optimizer's loop ended. A run that stops on
+    maxloop is still mid-flight: the design is smoother and fatter than
+    its settled shape, which is the usual explanation for 'the finer grid
+    lost its branching' - finer grids need more iterations, not just more
+    time per iteration."""
+    if not conv:
+        return ""
+    try:
+        reason = conv.get("stop_reason")
+        if reason == "topology":
+            return ("Settled after %d iterations - only %.3g of the material "
+                    "still moving. (change %.4g never reached tolx %.4g; that "
+                    "one is a max over single cells, so on a fine grid a few "
+                    "flickering cells hold it up long after the design stops "
+                    "moving.)"
+                    % (conv["iterations"], conv["final_topology_change"],
+                       conv["final_change"], conv["tolx"]))
+        if reason == "tolx" or (reason is None and conv.get("converged")):
+            return ("Converged after %d iterations (change %.4g <= tolx %.4g)."
+                    % (conv["iterations"], conv["final_change"], conv["tolx"]))
+        return ("NOT CONVERGED: stopped at maxloop %d with change %.4g "
+                "(> tolx %.4g) - raise maxloop for a settled design."
+                % (conv["maxloop"], conv["final_change"], conv["tolx"]))
+    except Exception:
+        return ""
+
+
 def model_info_text(model):
     """The Data-panel readout: elements / DOFs / size."""
     if not model:
@@ -694,12 +726,16 @@ def build_data_spec(state, model):
         volume = [(v * design + solid) * cell_vol for v in fractions]
     else:
         volume = fractions
+    info = model_info_text(model)
+    conv = state.get("convergence")
+    if conv:
+        info = (info + "\n" + conv) if info else conv
     return json.dumps({
         "spec": "diatom_data",
         "version": 2,
         "objective_history": [float(v) for v in state.get("hist_obj") or []],
         "volume_history": volume,
-        "model_info": model_info_text(model),
+        "model_info": info,
     })
 
 
@@ -831,6 +867,9 @@ def export_scene(run_dir, model, opts, log):
         "nelx": model["nelx"], "nely": model["nely"], "nelz": model["nelz"],
         "voxel_size": model["voxel_size"],
         "volfrac": float(opts["volfrac"]), "penal": float(opts["penal"]),
+        # both travel: the runner prefers rmin_units when it is positive and
+        # falls back to the voxel radius otherwise (see resolve_rmin)
+        "rmin_units": float(opts["rmin_units"]),
         "rmin": float(opts["rmin"]),
         "maxloop": int(opts["maxloop"]), "tolx": float(opts["tolx"]),
         "loads": load_entries,
@@ -847,7 +886,43 @@ def export_scene(run_dir, model, opts, log):
         "bounds_min": model["bounds_min"], "bounds_max": model["bounds_max"],
     }
     config.update(exported)
+    warn_rmin(model, opts, log)
     return config, None
+
+
+def warn_rmin(model, opts, log):
+    """`rmin` is a minimum member size in MODEL UNITS, but the density filter
+    works on the voxel lattice, so what matters is how many voxels it spans.
+    Below one voxel the filter has no neighbours to reach and collapses to an
+    identity - the result speckles into checkerboard noise. The runner logs
+    this too, but only once a solve is underway; catching it here puts it in
+    the `status` panel before anything is spent.
+
+    This component is the only place that knows both numbers: `rmin` arrives
+    from the Configurator, the grid from the Model."""
+    try:
+        units = float(opts.get("rmin_units") or 0.0)
+        if units <= 0.0:
+            return                      # auto mode - the runner picks 1.5 voxels
+        nel = [model["nelx"], model["nely"], model["nelz"]]
+        size = [model["bounds_max"][i] - model["bounds_min"][i] for i in range(3)]
+        cell = sum(size[i] / max(1, nel[i]) for i in range(3)) / 3.0
+        if cell <= 0:
+            return
+        vox = units / cell
+        if vox <= 1.0:
+            log("WARNING: rmin is %.4g model units, which is only %.3g voxels "
+                "at this voxel size (%.4g). Under one voxel the smoothing "
+                "filter switches OFF and the result will break up into "
+                "checkerboard speckle. Raise rmin to about %.3g, or use a "
+                "smaller voxel size." % (units, vox, cell, 2.0 * cell))
+        elif vox > 12.0:
+            log("WARNING: rmin is %.4g model units = %.3g voxels. Filters "
+                "this wide are slow to build and grow memory roughly with "
+                "the cube of the radius; the design will also come out "
+                "heavily smoothed." % (units, vox))
+    except Exception:
+        pass                            # never block a run over a warning
 
 
 def start_run(state, log, env, model, model_err, opts, opt_err):
@@ -1113,6 +1188,9 @@ def finish_run(state, log, env, allow_bake=True):
         if hist_obj:
             log("Final objective (compliance): %.4f after %d iterations."
                 % (hist_obj[-1], len(hist_obj)))
+        state["convergence"] = convergence_text(run_status.get("convergence"))
+        if state["convergence"]:
+            log(state["convergence"])
         stl_path = run_status.get("stl", "")
         # the bake setting travels inside the run's own config, so an
         # adopted run bakes (or not) exactly as it was started

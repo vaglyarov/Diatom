@@ -15,6 +15,14 @@ import numpy as np
 from pytopo3d.utils.results_manager import ResultsManager
 from pytopo3d.visualization.display import display_3D
 
+# Diatom brand palette for the boundary-condition overlays. Each colour is
+# only the high end of a white->colour ramp built in display_3D, so changing
+# these swaps the hue without touching the density shading. The design itself
+# stays neutral grey (elements forced solid are part of it, at density 1.0).
+COLOR_OBSTACLE = "#F9B342"    # voids / keep-empty regions
+COLOR_LOAD = "#6580E1"
+COLOR_CONSTRAINT = "#F85549"  # supports
+
 
 def create_frame(
     density: np.ndarray,
@@ -67,7 +75,7 @@ def create_frame(
         obstacle_array = obstacle_mask.astype(float)
         arrays.append(obstacle_array)
         thresholds.append(0.5)
-        colors.append("yellow")
+        colors.append(COLOR_OBSTACLE)
         labels.append("Obstacles")
         alphas.append(0.3)  # Make obstacles transparent
 
@@ -75,7 +83,7 @@ def create_frame(
     if loads_array is not None:
         arrays.append(loads_array)
         thresholds.append(0.5)
-        colors.append("blue")
+        colors.append(COLOR_LOAD)
         labels.append("Loads")
         alphas.append(0.9)
 
@@ -83,7 +91,7 @@ def create_frame(
     if constraints_array is not None:
         arrays.append(constraints_array)
         thresholds.append(0.5)
-        colors.append("red")
+        colors.append(COLOR_CONSTRAINT)
         labels.append("Constraints")
         alphas.append(0.9)
 

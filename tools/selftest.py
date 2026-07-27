@@ -18,6 +18,7 @@ Exit code 0 = the installation can solve. Non-zero = it cannot, with a
 plain-language reason.
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -51,6 +52,35 @@ MISSING_HINT = ("Re-run install.sh in the Diatom folder - it will offer to "
                 "install whatever is missing.")
 
 
+@contextlib.contextmanager
+def quiet_console():
+    """Silence log output to the terminal, but never to a file.
+
+    A solve prints a line per iteration, which would bury the installer's own
+    output. Detaching root's handlers is not enough: pytopo3d's get_logger()
+    attaches a StreamHandler(sys.stdout) to each named logger at import time,
+    bound to the real stdout before any redirect this script does. So walk
+    every logger that exists and pull its console handlers, putting them back
+    afterwards. FileHandler subclasses StreamHandler and is deliberately
+    spared, so topo_runner.log still records everything for diagnosis.
+    """
+    saved = []
+    loggers = [logging.getLogger()]
+    loggers += [lg for lg in logging.Logger.manager.loggerDict.values()
+                if isinstance(lg, logging.Logger)]
+    for lg in loggers:
+        for h in list(lg.handlers):
+            if (isinstance(h, logging.StreamHandler)
+                    and not isinstance(h, logging.FileHandler)):
+                lg.removeHandler(h)
+                saved.append((lg, h))
+    try:
+        yield
+    finally:
+        for lg, h in saved:
+            lg.addHandler(h)
+
+
 def check_imports():
     """Everything the solver imports up front."""
     try:
@@ -70,7 +100,7 @@ def check_imports():
     ok("core packages + solver import cleanly")
 
 
-def write_test_model(d):
+def write_test_model(d, extra=None):
     """A box domain, a support slab at x-min and a load slab at x-max -
     the same three region kinds a real definition feeds the solver."""
     import trimesh
@@ -97,6 +127,8 @@ def write_test_model(d):
         "support_mesh": "support_mesh.stl",
         "loads": [{"mesh": "load_mesh_0.stl", "force": [0.0, 0.0, -1.0]}],
     }
+    if extra:
+        cfg.update(extra)
     cfg_path = os.path.join(d, "config.json")
     with open(cfg_path, "w") as f:
         json.dump(cfg, f, indent=2)
@@ -113,23 +145,15 @@ def check_pipeline():
     """
     import topo_runner
 
-    # topo_runner logs progress to the console and, once main() starts, to a
-    # topo_runner.log beside the config. Detach the console handler for the
-    # duration: a raw traceback helps nobody here, and this script reports
-    # any failure itself. The log file keeps the full detail.
-    root = logging.getLogger()
-    console = [h for h in root.handlers if isinstance(h, logging.StreamHandler)]
-    for h in console:
-        root.removeHandler(h)
-
     d = tempfile.mkdtemp(prefix="diatom_selftest_")
     keep = os.environ.get("DIATOM_SELFTEST_KEEP")
     try:
         cfg_path = write_test_model(d)
         try:
             # main() prints a "PREVIEW DONE:" line for Grasshopper to read;
-            # swallow it so the installer output stays tidy.
-            with open(os.devnull, "w") as devnull:
+            # swallow it so the installer output stays tidy. The log file
+            # beside the config keeps the full detail either way.
+            with quiet_console(), open(os.devnull, "w") as devnull:
                 stdout, sys.stdout = sys.stdout, devnull
                 try:
                     topo_runner.main(cfg_path, preview_mode=True)
@@ -149,8 +173,6 @@ def check_pipeline():
         with open(report_path) as f:
             report = json.load(f)
     finally:
-        for h in console:
-            root.addHandler(h)
         if not keep:
             import shutil
             shutil.rmtree(d, ignore_errors=True)
@@ -171,6 +193,149 @@ def check_pipeline():
             "nearest-surface query is not working correctly.", MISSING_HINT)
     ok("test model voxelizes correctly (%d cells, %d fixed, %d loaded)"
        % (counts["active"], counts["support"], loads[0]["cells"]))
+
+
+def check_linear_solver():
+    """Prove the linear solver actually solves, rather than merely returning.
+
+    Every iteration of a solve is a K u = F system, and the CPU solver is
+    monkey-patched in at runtime (PyTorch CG when available, SciPy CG or
+    PyPardiso otherwise). If that ever returns a wrong-but-finite vector -
+    a plausible way for a torch API change to fail - the run still completes
+    and still writes a mesh; it is just not the optimum, and nothing about
+    the output announces it. Checking that ||Ax - b|| / ||b|| is actually
+    small is the only way to catch that from the outside.
+    """
+    import numpy as np
+    import scipy.sparse as sp
+    import topo_runner
+
+    with quiet_console():
+        name = topo_runner.install_fast_solver()
+    import pytopo3d.utils.solver as solver_mod
+    solve = solver_mod.solvers["cpu"]
+
+    # A symmetric, diagonally dominant (so positive definite) sparse system,
+    # which is what an assembled stiffness matrix looks like to CG.
+    rng = np.random.default_rng(0)
+    n = 500
+    A = sp.random(n, n, density=0.01, random_state=0, format="csr")
+    A = (A + A.T).tocsr() + sp.eye(n, format="csr") * 10.0
+    A = sp.csr_matrix(A)
+    b = rng.standard_normal(n)
+
+    try:
+        with quiet_console():
+            x = np.asarray(solve(A, b), dtype=float).ravel()
+    except Exception as e:
+        die("The linear solver (%s) raised on a test system: %s" % (name, e),
+            "This usually means a package version changed underneath Diatom. "
+            + MISSING_HINT)
+
+    if x.shape != (n,) or not np.all(np.isfinite(x)):
+        die("The linear solver (%s) returned a malformed result." % name,
+            MISSING_HINT)
+    residual = float(np.linalg.norm(A @ x - b) / np.linalg.norm(b))
+    if not np.isfinite(residual) or residual > 1e-6:
+        die("The linear solver (%s) returned a WRONG answer: relative "
+            "residual %.3g, expected under 1e-6." % (name, residual),
+            "Solves would appear to succeed while producing structures that "
+            "are not actually optimal. Re-running install.sh is safe; if it "
+            "persists, the PyTorch version may be incompatible.")
+    ok("linear solver is accurate (%s, residual %.1e)" % (name, residual))
+
+
+def check_solve():
+    """Run a real optimization, not just the voxelizer.
+
+    Voxelizing proves the geometry stack works; it says nothing about the
+    part that does the actual work. Everything below is reached ONLY by a
+    genuine solve: the monkey-patched PyTorch conjugate-gradient solver (an
+    exception there kills a run outright, and torch's sparse API is the most
+    likely thing to drift under a version bump), the filter build, the
+    optimality-criteria update, both stopping rules, and marching cubes on
+    the way out. Without this an installation can pass its self-test and
+    still fail on the user's first real run - which is the single most
+    annoying way for this to go wrong, because by then they blame the model.
+
+    Kept tiny (160 elements, 825 DOF) so it costs a couple of seconds.
+    """
+    import numpy as np
+    import topo_runner
+
+    d = tempfile.mkdtemp(prefix="diatom_selftest_solve_")
+    keep = os.environ.get("DIATOM_SELFTEST_KEEP")
+    try:
+        cfg_path = write_test_model(d, extra={
+            "penal": 3.0,
+            # exercises resolve_rmin's model-units path: 2 units / 1.0 cell
+            "rmin_units": 2.0,
+            "maxloop": 40,
+            "tolx": 0.01,
+            "iso_threshold": 0.5,
+            "remove_islands": True,
+        })
+        try:
+            with quiet_console(), open(os.devnull, "w") as devnull:
+                stdout, sys.stdout = sys.stdout, devnull
+                try:
+                    topo_runner.main(cfg_path)
+                finally:
+                    sys.stdout = stdout
+        except ModuleNotFoundError as e:
+            die("The solver environment is missing the '%s' package."
+                % (e.name or e), MISSING_HINT)
+        except Exception as e:
+            keep = True
+            die("The optimizer failed to run: %s" % e,
+                "Full log: %s" % os.path.join(d, "topo_runner.log"))
+
+        status_path = os.path.join(d, "status.json")
+        if not os.path.exists(status_path):
+            keep = True
+            die("The test solve produced no status file.",
+                "Full log: %s" % os.path.join(d, "topo_runner.log"))
+        with open(status_path) as f:
+            status = json.load(f)
+        if status.get("status") != "done":
+            keep = True
+            die("The test solve reported: %s"
+                % status.get("error", "an unknown error"),
+                "Full log: %s" % os.path.join(d, "topo_runner.log"))
+
+        conv = status.get("convergence") or {}
+        compliance = conv.get("final_compliance")
+        if compliance is None or not np.isfinite(compliance) or compliance <= 0:
+            keep = True
+            die("The test solve returned a nonsensical compliance (%s), which "
+                "means the linear solver is not working correctly."
+                % compliance,
+                "Full log: %s" % os.path.join(d, "topo_runner.log"))
+
+        # A working optimizer separates material from void. A broken linear
+        # solve typically leaves the field flat at volfrac instead.
+        dens = np.load(os.path.join(d, "optimized_design.npy"))
+        solid = float((dens >= 0.5).mean())
+        if not 0.02 < solid < 0.95:
+            keep = True
+            die("The test solve produced an implausible design (%.1f%% solid "
+                "at threshold) - the optimizer is not converging correctly."
+                % (100 * solid),
+                "Full log: %s" % os.path.join(d, "topo_runner.log"))
+
+        stl = os.path.join(d, "optimized_design.stl")
+        if not os.path.exists(stl) or os.path.getsize(stl) == 0:
+            keep = True
+            die("The test solve produced no result mesh - marching cubes or "
+                "the STL export is not working.",
+                "Full log: %s" % os.path.join(d, "topo_runner.log"))
+    finally:
+        if not keep:
+            import shutil
+            shutil.rmtree(d, ignore_errors=True)
+
+    ok("test model solves end to end (%d iterations, %s, compliance %.4g)"
+       % (conv.get("iterations", 0), conv.get("stop_reason", "?"), compliance))
 
 
 def check_export():
@@ -205,5 +370,7 @@ def check_optional():
 if __name__ == "__main__":
     check_imports()
     check_pipeline()
+    check_linear_solver()
+    check_solve()
     check_export()
     check_optional()

@@ -95,7 +95,59 @@ def top3d(
     history_frequency: int = 10,
     use_gpu: bool = False,
     iter_callback: Optional[Callable[[int, np.ndarray], None]] = None,
+    stats: Optional[Dict[str, Any]] = None,
+    tol_topology: float = 2e-4,
 ) -> Union[np.ndarray, Tuple[np.ndarray, Dict[str, Any]]]:
+    """`stats`, when a dict is passed in, is filled with how the loop ended
+    (iterations, final change, and which stopping rule fired) so callers can
+    tell a settled design from a truncated one.
+
+    Two stopping rules besides `maxloop`:
+
+    * `tolx` - the classic SIMP criterion used by top88/top3d: stop when
+      `change`, the LARGEST density move of any single element, falls below
+      it.
+    * `tol_topology` - the *overall topological alteration*,
+      `sum_e |x_e^k - x_e^(k-1)| / sum_e x_e^k <= tau`, i.e. the fraction of
+      the total material that moved this iteration.
+
+    The second exists because the first scales badly with element count, a
+    limitation documented in the SEMDOT paper (Fu, Rolfe, Chiu, Wang, Huang
+    & Ghabraie, 2020, arXiv:2005.09233, sec. 2.5), which proposes exactly
+    this global measure in its place with tau = 0.001. `change` is a MAX over
+    every element, so on a fine grid a handful of cells flickering between
+    iterations pins it far above `tolx` indefinitely while the rest of the
+    design sits still - measured here on a 62,640-cell model, the geometry
+    was settled by iteration 38 and `change` was still 0.05 at iteration 617.
+    Summing instead of maxing makes the measure reflect whether the design as
+    a whole is still moving.
+
+    The same paper warns that the BESO-style objective-function criterion
+    "may cause premature termination", which a windowed-compliance rule
+    tried here confirmed empirically: it stopped a run 6x early and gave up
+    3.7% stiffness. Hence a design-variable measure, not an objective one.
+
+    THE MEASURE is the paper's; THE DEFAULT TOLERANCE is not. SEMDOT's
+    tau = 0.001 is set for Heaviside-projected, near-binary designs, and
+    plain-SIMP densities are smooth, so the same number lands much looser.
+    Calibrated against a 700-iteration reference run of a real 26,400-cell
+    model with every stopping rule disabled (compliance is a minimum, so
+    higher = worse):
+
+        tau     stops at   compliance   vs reference   iterations saved
+        2e-3          55       4.9151         +4.38%                92%
+        1e-3          92       4.8424         +2.84%                87%
+        5e-4         144       4.7798         +1.51%                79%
+        2e-4         261       4.7388         +0.64%                63%   <-
+        1e-4         470       4.7199         +0.24%                33%
+        2e-5       never
+
+    2e-4 is the knee: tightening further costs ~80% more iterations to buy
+    0.4 more percentage points. For reference, on that same model `change`
+    was still 0.013 at iteration 697 - `tolx` alone would never have fired.
+
+    Set `tol_topology=0` to disable it and get `tolx`-only behaviour.
+    """
     # ─────────────────────── setup
     gpu = HAS_CUPY and use_gpu
     if use_gpu and not HAS_CUPY:
@@ -220,6 +272,10 @@ def top3d(
 
     # ─────────────────────── main loop
     loop, change, c_prev = 0, 1.0, np.inf
+    # previous physical densities, for the topological-alteration measure
+    xPhys_prev = None
+    topo_change = 1.0
+    stop_reason = None      # set only when the topology rule breaks the loop
     if save_history:
         history_frequency = max(history_frequency, 1)
         if gpu:
@@ -349,6 +405,18 @@ def top3d(
                 current_vol = xPhys[~obstacle_mask].mean()
             x = xnew
 
+        # ---------------------------- overall topological alteration
+        # sum_e |x_e^k - x_e^(k-1)| / sum_e x_e^k  - the share of the total
+        # material that shifted this iteration. Measured on xPhys, the
+        # filtered field the exported geometry is actually thresholded from.
+        xp = cp if gpu else np
+        xPhys_now = xPhys_gpu if gpu else xPhys
+        if xPhys_prev is not None:
+            denom = float(xp.sum(xPhys_now))
+            topo_change = (float(xp.sum(xp.abs(xPhys_now - xPhys_prev))) / denom
+                           if denom > 0.0 else 0.0)
+        xPhys_prev = xPhys_now.copy()
+
         # ------------------------------------------------ logging / history
         c_delta, c_prev = c - c_prev, c
         iter_t = time.time() - t0
@@ -365,7 +433,7 @@ def top3d(
         logger.info(
             f"Iter {loop:4d}: Obj={c:9.4f}, ΔObj={c_delta:9.4f}, "
             f"Vol={current_vol:6.3f}, change={change:6.3f}, "
-            f"time={iter_t:5.2f}s"
+            f"dTopo={topo_change:7.5f}, time={iter_t:5.2f}s"
         )
 
         if iter_callback is not None:
@@ -375,7 +443,35 @@ def top3d(
             except Exception:
                 logger.exception("iter_callback failed - continuing")
 
+        # Checked LAST, so the iteration that triggers it is fully logged and
+        # handed to the callback before the loop breaks. Skips loop 1, which
+        # has no previous field to compare against.
+        if tol_topology > 0.0 and loop > 1 and topo_change <= tol_topology:
+            stop_reason = "topology"
+            logger.info(
+                f"Topology settled: {topo_change:.5f} of the material moved "
+                f"this iteration (<= {tol_topology}) - stopping."
+            )
+            break
+
     # ─────────────────────── final output
+    if stop_reason is None:
+        stop_reason = "tolx" if change <= tolx else "maxloop"
+    if stats is not None:
+        stats.update({
+            "iterations": loop,
+            "maxloop": maxloop,
+            "final_change": float(change),
+            "tolx": float(tolx),
+            "stop_reason": stop_reason,
+            "final_topology_change": float(topo_change),
+            "tol_topology": float(tol_topology),
+            # tolx and topology both mean "this design is settled"; maxloop
+            # means "this is wherever it happened to be when the budget ran
+            # out", which is a materially different thing to hand a user
+            "converged": stop_reason in ("tolx", "topology"),
+            "final_compliance": float(c_prev) if np.isfinite(c_prev) else None,
+        })
     final_xPhys = cp.asnumpy(xPhys_gpu) if gpu else xPhys
     if save_history:
         return final_xPhys, history

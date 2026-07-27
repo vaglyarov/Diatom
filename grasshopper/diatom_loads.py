@@ -13,6 +13,15 @@
 #   forces     Vector3d,  LIST   One vector per region (or one for all);
 #                                length = magnitude
 #
+# ON MAGNITUDES: only the RATIOS between regions, and the directions,
+# change the resulting shape. Minimum-compliance optimization under a
+# volume constraint is scale-invariant in the load - scaling every vector
+# by the same factor multiplies the compliance by that factor squared and
+# leaves the geometry identical (verified: 1x / 3x / 20x give the same
+# design to within the optimizer's 1e-3 bisection tolerance). The physics
+# is dimensionless (E = 1 on unit-cube elements), so a vector of length 5
+# is "five times whatever length-1 means", not 5 kN.
+#
 # OUTPUTS:
 #   loads      str - connect to the Diatom Model `loads` input
 #
@@ -42,7 +51,9 @@ INPUT_HINTS = {
                 "Required.",
     "forces":   "One force vector per load region (vector LENGTH = "
                 "magnitude); a single vector applies to all regions. "
-                "Required.",
+                "Only the RATIOS between regions and the directions "
+                "affect the shape - scaling every load by the same "
+                "factor gives an identical design. Required.",
 }
 
 

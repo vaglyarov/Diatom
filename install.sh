@@ -157,6 +157,35 @@ else
         ""|[yY]*) MINIFORGE_DIR="$HOME/miniforge3" ;;
         *)     MINIFORGE_DIR="${answer/#\~/$HOME}" ;;
     esac
+
+    # Validate the destination before anything is written to it. This path is
+    # recorded as "conda_root" in the config, and uninstall.sh will offer to
+    # "rm -rf" it later on the strength of that record — so it must be a
+    # folder THIS script created, never one that was already in use. Requiring
+    # an absolute path to a missing-or-empty directory guarantees that.
+    case "$MINIFORGE_DIR" in
+        /*) : ;;
+        *)  fail "Please give an absolute path starting with '/' (for example $HOME/miniforge3)." ;;
+    esac
+    MINIFORGE_DIR="${MINIFORGE_DIR%/}"          # drop any trailing slash
+    case "$MINIFORGE_DIR" in
+        "" | / | /bin | /sbin | /usr | /usr/* | /etc | /etc/* | /var | /var/* \
+        | /System | /System/* | /Library | /Library/* | /Applications \
+        | /Applications/* | /Volumes | /private | /private/* | /opt | /Users \
+        | /tmp)
+            fail "Refusing to install Miniforge into a system location ($MINIFORGE_DIR).
+   Pick somewhere in your home folder, e.g. $HOME/miniforge3" ;;
+    esac
+    [ "$MINIFORGE_DIR" = "$HOME" ] && fail "Miniforge needs its own folder, not your home folder directly.
+   Try $HOME/miniforge3"
+    if [ -e "$MINIFORGE_DIR" ] && [ -n "$(ls -A "$MINIFORGE_DIR" 2>/dev/null)" ]; then
+        fail "$MINIFORGE_DIR already exists and is not empty.
+   Miniforge must go into a new (or empty) folder, so that uninstalling
+   Diatom can never remove anything that was already there.
+   Pick a different path, or delete that folder yourself first."
+    fi
+    [ -d "$(dirname "$MINIFORGE_DIR")" ] || fail "The folder that would contain Miniforge does not exist:
+   $(dirname "$MINIFORGE_DIR")"
     URL="$MINIFORGE_URL";  EXPECTED_SHA="$MINIFORGE_SHA256"
     if $INTEL_MAC; then
         URL="$MINIFORGE_URL_INTEL"; EXPECTED_SHA="$MINIFORGE_SHA256_INTEL"

@@ -143,6 +143,34 @@ esac
 # ── 2. Miniforge (only if Diatom installed it) ───────────────────────
 # Guarded on the recorded path, not the one just found: if Diatom's own
 # Miniforge is gone, the flag must not transfer to somebody else's conda.
+# Second line of defence on the recorded path. install.sh already refuses to
+# put Miniforge anywhere but a new folder, but config.json is a plain text
+# file a user could edit or corrupt, and this branch runs "rm -rf" on whatever
+# it says. Anything that is not plausibly a conda root gets refused outright.
+safe_to_remove() {
+    local p="${1%/}"
+    case "$p" in
+        "" | / | /bin | /sbin | /usr | /usr/* | /etc | /etc/* | /var | /var/* \
+        | /System | /System/* | /Library | /Library/* | /Applications \
+        | /Applications/* | /Volumes | /private | /private/* | /opt | /Users \
+        | /tmp) return 1 ;;
+    esac
+    [ "$p" = "$HOME" ] && return 1
+    # a real conda root has a conda binary in it
+    [ -x "$p/bin/conda" ] || return 1
+    return 0
+}
+
+if $INSTALLED_MINIFORGE && [ -n "$RECORDED_ROOT" ] && [ -d "$RECORDED_ROOT" ] \
+   && ! safe_to_remove "$RECORDED_ROOT"; then
+    echo
+    note "The recorded Miniforge location does not look like a conda"
+    note "installation, so it will NOT be removed automatically:"
+    note "  $RECORDED_ROOT"
+    note "If that path is wrong, delete it yourself after checking it."
+    INSTALLED_MINIFORGE=false
+fi
+
 if $INSTALLED_MINIFORGE && [ -n "$RECORDED_ROOT" ] && [ -d "$RECORDED_ROOT" ]; then
     echo
     note "The Diatom installer originally installed Miniforge at:"

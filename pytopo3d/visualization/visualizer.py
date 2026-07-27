@@ -12,7 +12,12 @@ from typing import Any, Dict, Optional
 import numpy as np
 
 from pytopo3d.utils.results_manager import ResultsManager
-from pytopo3d.visualization.animation import save_optimization_gif
+from pytopo3d.visualization.animation import (
+    COLOR_CONSTRAINT,
+    COLOR_LOAD,
+    COLOR_OBSTACLE,
+    save_optimization_gif,
+)
 from pytopo3d.visualization.runner import create_visualization
 
 
@@ -88,7 +93,7 @@ def visualize_initial_setup(
 
     arrays_to_visualize = [obstacle_array, loads_array, constraints_array]
     thresholds = [0.5, 0.5, 0.5]
-    colors = ["yellow", "blue", "red"]
+    colors = [COLOR_OBSTACLE, COLOR_LOAD, COLOR_CONSTRAINT]
     labels = ["Obstacles", "Loads", "Constraints"]
     alphas = [0.3, 0.9, 0.9]  # Make obstacles transparent
 
@@ -154,7 +159,7 @@ def visualize_final_result(
     obstacle_array = combined_obstacle_mask.astype(float)
     combined_arrays = [design_only, obstacle_array, loads_array, constraints_array]
     combined_thresholds = [disp_thres, 0.5, 0.5, 0.5]
-    combined_colors = ["gray", "yellow", "blue", "red"]
+    combined_colors = ["gray", COLOR_OBSTACLE, COLOR_LOAD, COLOR_CONSTRAINT]
     combined_labels = ["Optimized Design", "Obstacles", "Loads", "Constraints"]
     combined_alphas = [0.9, 0.3, 0.9, 0.9]  # Make obstacles transparent
 

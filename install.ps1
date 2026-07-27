@@ -34,6 +34,12 @@ $CorePkgs   = [ordered]@{
     numpy = "numpy=2.4"; scipy = "scipy=1.17"; skimage = "scikit-image=0.26"
     trimesh = "trimesh=4.12"; PIL = "pillow=12.3"; matplotlib = "matplotlib=3.11"
     pandas = "pandas=3.0"; rtree = "rtree=1.4"; networkx = "networkx=3.6"
+    # pip is required, not incidental: environment-win.yml installs pypardiso
+    # through it. A fresh install gets pip from that yml, but the top-up path
+    # further down only repairs what is listed here, so leaving pip out means
+    # an older environment gets "repaired" without it and pypardiso never
+    # lands. Same drift that once cost every Mac user the fast solver.
+    pip = "pip"
 }
 $ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ConfigDir  = Join-Path $env:USERPROFILE ".diatom"

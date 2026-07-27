@@ -32,6 +32,12 @@ class Arrow3D(FancyArrowPatch):
         return np.min(zs)
 
 
+# Diatom brand palette for the XYZ orientation triad.
+AXIS_COLOR_X = "#F85549"
+AXIS_COLOR_Y = "#50C598"
+AXIS_COLOR_Z = "#6580E1"
+
+
 def _add_axis_legend(ax, fig):
     """
     Add axis direction indicators as a separate legend/annotation in the corner
@@ -55,7 +61,7 @@ def _add_axis_legend(ax, fig):
     # Create arrows for each axis with same length
     arrow_length = 0.8
 
-    # X-axis (Red)
+    # X-axis
     x_arrow = Arrow3D(
         [0, arrow_length],
         [0, 0],
@@ -63,14 +69,15 @@ def _add_axis_legend(ax, fig):
         mutation_scale=15,
         lw=2,
         arrowstyle="-|>",
-        color="red",
+        color=AXIS_COLOR_X,
     )
     legend_ax.add_artist(x_arrow)
     legend_ax.text(
-        arrow_length + 0.1, 0, 0, "X", color="red", fontsize=12, fontweight="bold"
+        arrow_length + 0.1, 0, 0, "X", color=AXIS_COLOR_X, fontsize=12,
+        fontweight="bold"
     )
 
-    # Y-axis (Green)
+    # Y-axis
     y_arrow = Arrow3D(
         [0, 0],
         [0, arrow_length],  # Points along Y
@@ -78,7 +85,7 @@ def _add_axis_legend(ax, fig):
         mutation_scale=15,
         lw=2,
         arrowstyle="-|>",
-        color="green",
+        color=AXIS_COLOR_Y,
     )
     legend_ax.add_artist(y_arrow)
     legend_ax.text(
@@ -86,12 +93,12 @@ def _add_axis_legend(ax, fig):
         arrow_length + 0.1,
         0,
         "Y",
-        color="green",
+        color=AXIS_COLOR_Y,
         fontsize=12,
         fontweight="bold",  # Label at Y end
     )
 
-    # Z-axis (Blue)
+    # Z-axis
     z_arrow = Arrow3D(
         [0, 0],
         [0, 0],
@@ -99,7 +106,7 @@ def _add_axis_legend(ax, fig):
         mutation_scale=15,
         lw=2,
         arrowstyle="-|>",
-        color="blue",
+        color=AXIS_COLOR_Z,
     )
     legend_ax.add_artist(z_arrow)
     legend_ax.text(
@@ -107,7 +114,7 @@ def _add_axis_legend(ax, fig):
         0,
         arrow_length + 0.1,
         "Z",
-        color="blue",
+        color=AXIS_COLOR_Z,
         fontsize=12,
         fontweight="bold",  # Label at Z end
     )
