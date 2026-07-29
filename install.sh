@@ -114,8 +114,9 @@ elif [ "$ARCH" = "x86_64" ]; then
     echo
     bold "⚠️  Intel Mac detected."
     note "Diatom has only been tested on Apple Silicon (M-chip) Macs."
-    note "It should work here, but the fast PyTorch solver is not"
-    note "available on Intel Macs, so solves will be noticeably slower."
+    note "It should work here: the fast PyTorch solver IS available on"
+    note "Intel Macs (conda-forge still builds osx-64), so speed should"
+    note "be comparable. It just has not been verified on this hardware."
     confirm "Continue anyway?" || exit 0
 else
     fail "Unrecognized architecture: $ARCH"

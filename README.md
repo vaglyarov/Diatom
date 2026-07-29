@@ -147,7 +147,7 @@ The uninstaller asks before removing each piece and doesn't deletes a conda inst
 | Platform          | Status                                                                                                                           |
 | ----------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | Apple Silicon Mac | ✅ Developed and tested here (On M1 and M2 Pro)                                                                                   |
-| Intel Mac         | ⚠️ Untested. The installer proceeds with a warning; the fast PyTorch solver isn't available, so solves use the slower SciPy path |
+| Intel Mac         | ⚠️ Untested. The installer proceeds with a warning, but the fast PyTorch solver is available here too — conda-forge still ships current `osx-64` builds (Intel resolves to `cpu_mkl`, Apple Silicon to `cpu_generic`) |
 | Windows           | ⚠️ Untested. The pieces are all cross-platform and `install.ps1` is provided, but it has never run on real hardware              |
 
 ## Project Status
