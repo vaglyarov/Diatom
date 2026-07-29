@@ -151,7 +151,13 @@ def to_meshes(items):
             if brep is not None:
                 # CreateFromBrep returns one mesh per face - join them so
                 # each input item stays ONE closed region
-                mp = rg.MeshingParameters.Default
+                #
+                # NOT MeshingParameters.Default: its adaptive refinement
+                # explodes on thin/near-degenerate solids (see diatom_loads.py
+                # to_meshes for the measured blow-up). FastRenderMesh's
+                # fixed-density meshing is immune to that and plenty accurate
+                # for a proximity/containment test at voxel-grid resolution.
+                mp = rg.MeshingParameters.FastRenderMesh
                 joined = rg.Mesh()
                 for m in rg.Mesh.CreateFromBrep(brep, mp) or []:
                     joined.Append(m)

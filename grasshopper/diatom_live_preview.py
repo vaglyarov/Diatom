@@ -21,6 +21,10 @@
 #   enabled  bool  Import the evolving design during the solve
 #                  (default True)
 #   freq     int   Refresh the preview every N iterations (default 10)
+#   keep_frames  bool  Also KEEP every refresh as a numbered STL in the
+#                      run's frames/ subfolder, for external animation
+#                      (default False). Without it each refresh
+#                      overwrites the last.
 #
 # OUTPUTS:
 #   preview  str - connect to the Diatom Configurator `live_preview` input
@@ -44,6 +48,10 @@ INPUT_HINTS = {
                "idle. [True]",
     "freq":    "Refresh the live preview every N iterations. Larger = "
                "less overhead. [10]",
+    "keep_frames": "Keep every refresh as a numbered STL in the run's "
+                   "frames/ subfolder instead of overwriting one file - "
+                   "for animating the solve elsewhere (Blender). Costs "
+                   "disk: one mesh per refresh. [False]",
 }
 
 
@@ -79,14 +87,18 @@ try:
         "version": 1,
         "enabled": bool(val("enabled", True)),
         "frequency": max(1, int(val("freq", 10))),
+        "keep_frames": bool(val("keep_frames", False)),
     }
     preview = json.dumps(spec)
 
     log("live preview settings ready:")
     log("  enabled = %s" % spec["enabled"])
     log("  frequency = every %d iteration(s)" % spec["frequency"])
+    log("  keep frames = %s" % spec["keep_frames"])
     if not spec["enabled"]:
         log("(enabled is False - the solver will not draw previews)")
+    elif spec["keep_frames"]:
+        log("(frames kept as frames/frame_####.stl in the run folder)")
 
 except Exception as e:
     import traceback

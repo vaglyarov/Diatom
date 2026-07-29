@@ -24,6 +24,7 @@ import base64
 import sys
 import json
 import os
+import shutil
 import time
 import logging
 import numpy as np
@@ -63,10 +64,158 @@ def voxelize_volume(mesh_path, centers):
 
 
 def voxelize_surface(mesh_path, centers, element_size):
-    """Return boolean mask: True for element centers within element_size of surface."""
+    """Legacy proximity test: element centers within 1.2 cells of the surface.
+
+    Kept only for configs written before typed regions existed. It selects a
+    band 2.4 cells thick, so it lands on 2 OR 3 layers of centers depending on
+    where the surface falls relative to the grid - which is why it can never
+    produce a 1-cell-wide line. New code goes through voxelize_region.
+    """
     mesh = trimesh.load(mesh_path, force="mesh")
     _, dist, _ = closest_point(mesh, centers)
     return dist <= element_size * 1.2
+
+
+# ── typed voxelization: the selection rule follows the geometry's dimension ──
+#
+# Every rule below snaps world points onto the cell that CONTAINS them, so the
+# result is independent of where the geometry sits relative to the grid phase:
+#   point   -> exactly 1 cell
+#   curve   -> a 1-cell-wide digital line
+#   surface -> a 1-cell-thick shell
+#   volume  -> the filled interior
+# A proximity radius, by contrast, is phase-dependent (see voxelize_surface).
+
+def mask_from_points(points, coord_info, grid_shape):
+    """Boolean grid mask of the cells containing `points` (world space).
+
+    Points up to half a cell outside the grid are pulled onto the boundary
+    cell (they are rounding noise on geometry that touches the domain edge);
+    anything further out is dropped, so a region placed outside the domain
+    voxelizes to 0 cells and is reported rather than silently clamped.
+    """
+    bounds_min, _, steps = coord_info
+    nely, nelx, nelz = grid_shape
+    nel = np.array([nelx, nely, nelz], dtype=float)
+
+    pts = np.asarray(points, dtype=float).reshape(-1, 3)
+    mask = np.zeros(grid_shape, dtype=bool)
+    if len(pts) == 0:
+        return mask
+
+    # continuous cell coordinates: 0 at bounds_min, nel at bounds_max
+    frac = (pts - np.asarray(bounds_min, dtype=float)) / np.asarray(steps, dtype=float)
+    keep = np.all((frac >= -0.5) & (frac <= nel + 0.5), axis=1)
+    if not keep.any():
+        return mask
+
+    idx = np.clip(np.floor(frac[keep]).astype(int), 0, (nel - 1).astype(int))
+    # idx columns are (ix, iy, iz); the grid is indexed (iy, ix, iz)
+    mask[idx[:, 1], idx[:, 0], idx[:, 2]] = True
+    return mask
+
+
+def voxelize_curve(polyline, coord_info, grid_shape):
+    """1-cell-wide digital line through a world-space polyline.
+
+    Samples every segment at half the SMALLEST cell dimension, so consecutive
+    samples can never move more than half a cell on any axis and therefore
+    cannot skip a cell.
+    """
+    pts = np.asarray(polyline, dtype=float).reshape(-1, 3)
+    if len(pts) < 2:
+        return mask_from_points(pts, coord_info, grid_shape)
+
+    step = 0.5 * float(np.min(coord_info[2]))
+    chunks = []
+    for a, b in zip(pts[:-1], pts[1:]):
+        seg = float(np.linalg.norm(b - a))
+        n = max(1, int(np.ceil(seg / step))) if step > 0 else 1
+        t = np.linspace(0.0, 1.0, n + 1)[:, None]
+        chunks.append(a + t * (b - a))
+    return mask_from_points(np.vstack(chunks), coord_info, grid_shape)
+
+
+# Subdividing a large surface down to half-cell triangles is O(area / cell^2).
+# Past this many triangles we stop refining and accept a coarser sampling
+# rather than stall the run; the shell may then miss the odd cell.
+_SUBDIVIDE_TRI_CAP = 2_000_000
+
+
+def voxelize_mesh_surface(mesh, coord_info, grid_shape):
+    """1-cell-thick shell: refine the triangles until every edge is under half
+    a cell, then snap the resulting vertices (plus centroids) to their cells."""
+    max_edge = 0.4 * float(np.min(coord_info[2]))
+    verts, faces = np.asarray(mesh.vertices), np.asarray(mesh.faces)
+
+    if max_edge > 0 and len(faces):
+        est = float(mesh.area) / (0.5 * max_edge * max_edge) if mesh.area else 0.0
+        if est > _SUBDIVIDE_TRI_CAP:
+            # scale the target edge up so the refined mesh lands near the cap
+            max_edge *= float(np.sqrt(est / _SUBDIVIDE_TRI_CAP))
+            log.warning(
+                "Surface region is very large for this grid (~%.0f triangles at "
+                "half-cell sampling); refining to %.4g instead. Increase "
+                "voxel_size if the load looks patchy." % (est, max_edge)
+            )
+        try:
+            verts, faces = trimesh.remesh.subdivide_to_size(
+                mesh.vertices, mesh.faces, max_edge=max_edge
+            )
+        except Exception as e:
+            log.warning("Could not refine surface region (%s) - snapping the "
+                        "original vertices only." % e)
+            verts, faces = np.asarray(mesh.vertices), np.asarray(mesh.faces)
+
+    samples = [verts]
+    if len(faces):
+        # centroids close the gaps left by vertices alone on wide triangles
+        samples.append(verts[faces].mean(axis=1))
+    return mask_from_points(np.vstack(samples), coord_info, grid_shape)
+
+
+def voxelize_region(region, out_dir, centers, coord_info, grid_shape):
+    """Voxelize one typed region dict into a grid mask.
+
+    region keys: "kind" (point/curve/surface/volume) plus the geometry -
+    "points", "polyline", or "mesh" (an STL filename relative to out_dir).
+    A missing "kind" means a config written before typed regions existed: the
+    mesh is then classified by whether it is closed.
+
+    Returns (mask, note) where note is a human-readable string when the rule
+    used was not the one the kind asked for (currently only the thin-solid
+    fallback), else None.
+    """
+    kind = region.get("kind")
+
+    if kind == "point":
+        return mask_from_points(region.get("points", []), coord_info,
+                                grid_shape), None
+    if kind == "curve":
+        return voxelize_curve(region.get("polyline", []), coord_info,
+                              grid_shape), None
+
+    mesh_path = os.path.join(out_dir, region["mesh"])
+    mesh = trimesh.load(mesh_path, force="mesh")
+
+    if kind is None:
+        kind = "volume" if mesh.is_volume else "surface"
+
+    if kind == "volume":
+        solid = mesh
+        if not solid.is_watertight:
+            solid = solid.copy()
+            solid.fill_holes()
+        inside = solid.contains(centers).reshape(grid_shape, order="F")
+        if inside.any():
+            return inside, None
+        # A closed solid thinner than one cell contains no element centers at
+        # all. Squished boxes are the established way to model a sheet load,
+        # so fall back to the surface rule instead of failing the run.
+        return (voxelize_mesh_surface(mesh, coord_info, grid_shape),
+                "closed but thinner than one cell - treated as a surface")
+
+    return voxelize_mesh_surface(mesh, coord_info, grid_shape), None
 
 
 def get_element_centers(nelx, nely, nelz, bounds_min, bounds_max):
@@ -125,13 +274,19 @@ def build_force_field(load_mask, force_dir, force_mag):
     return force_field
 
 
-def build_force_field_multi(load_specs, centers, elem_size, grid_shape):
+def build_force_field_multi(load_specs, centers, coord_info, grid_shape,
+                            out_dir):
     """
     Build a (nely, nelx, nelz, 3) force field from per-region load specs.
 
-    load_specs: list of (mesh_path, force_vector) tuples. Each region's
-    TOTAL force equals its vector (|vector| = magnitude), distributed
-    evenly over the region's elements. Overlapping regions superpose.
+    load_specs: list of typed region dicts, each carrying a "force". Each
+    region's TOTAL force equals its vector (|vector| = magnitude), spread
+    evenly over the cells that region voxelizes to. So ONE item is ONE
+    region: a list of 20 points is 20 regions each carrying the full vector
+    (20x the total), while a single point cloud of 20 points is one region
+    whose vector is divided across its cells. Overlapping regions superpose,
+    which concentrates the per-cell share where they cross - it does not add
+    to the total.
 
     Returns (force_field, combined_load_mask); force_field is None when
     no region produced any load. Raises RuntimeError when a region
@@ -140,31 +295,36 @@ def build_force_field_multi(load_specs, centers, elem_size, grid_shape):
     force_field = np.zeros(grid_shape + (3,))
     combined = np.zeros(grid_shape, dtype=bool)
 
-    for i, (path, vec) in enumerate(load_specs):
-        v = np.asarray(vec, dtype=float)
+    for i, spec in enumerate(load_specs):
+        label = region_label(spec)
+        v = np.asarray(spec.get("force", [0, 0, -1]), dtype=float)
         mag = float(np.linalg.norm(v))
         if mag <= 1e-12:
-            log.warning(f"Load region {i} ('{os.path.basename(path)}') has a "
-                        "zero-length force vector - skipped.")
+            log.warning(f"Load region {i} ({label}) has a zero-length force "
+                        "vector - skipped.")
             continue
-        mask = voxelize_surface(path, centers, elem_size)
-        mask = mask.reshape(grid_shape, order="F")
+        mask, note = voxelize_region(spec, out_dir, centers, coord_info,
+                                     grid_shape)
+        if note:
+            log.info(f"Load region {i} ({label}): {note}")
         n = int(mask.sum())
         if n == 0:
             raise RuntimeError(
-                f"Load region {i} ('{os.path.basename(path)}') voxelized to 0 "
-                "elements - the region is smaller than one grid cell. "
-                "Increase the grid resolution or enlarge the load geometry."
+                f"Load region {i} ({label}) voxelized to 0 elements - it is "
+                "outside the domain bounding box, or smaller than one grid "
+                "cell. Move it onto the domain, enlarge it, or decrease "
+                "voxel_size."
             )
         if (mask & combined).any():
             log.info(f"Load region {i} overlaps a previous region - forces sum.")
         force_field[mask] += v / n
         combined |= mask
-        log.info(f"Load region {i}: {n} elements, "
-                 f"direction {(v / mag).round(3)}, magnitude {mag:.4g}")
+        log.info(f"Load region {i} ({label}): {n} elements, "
+                 f"direction {(v / mag).round(3)}, magnitude {mag:.4g} "
+                 f"({mag / n:.4g} per element)")
 
     if not combined.any():
-        log.warning("No load elements found - check your load meshes.")
+        log.warning("No load elements found - check your load geometry.")
         return None, combined
     return force_field, combined
 
@@ -222,15 +382,27 @@ def build_masks(cfg, out_dir):
     # Passed straight to top3d(support_mask=...): all corner nodes of the
     # marked elements are fully fixed. None means the library's default
     # (left wall at x=0).
+    support_specs = support_specs_from_cfg(cfg)
     support_mask = None
-    support_file = mesh_path("support_mesh")
-    if support_file and os.path.exists(support_file):
-        log.info("Voxelizing support mesh...")
-        support_near = voxelize_surface(support_file, centers, elem_size)
-        support_mask = support_near.reshape(grid_shape, order="F")
+    if support_specs:
+        log.info("Voxelizing %d support region(s)..." % len(support_specs))
+        support_mask = np.zeros(grid_shape, dtype=bool)
+        for i, spec in enumerate(support_specs):
+            if "mesh" in spec and not os.path.exists(
+                    os.path.join(out_dir, spec["mesh"])):
+                log.warning("Support region %d: %s is missing - skipped."
+                            % (i, spec["mesh"]))
+                continue
+            mask, note = voxelize_region(spec, out_dir, centers, coord_info,
+                                         grid_shape)
+            if note:
+                log.info(f"Support region {i} ({region_label(spec)}): {note}")
+            log.info("Support region %d (%s): %d elements"
+                     % (i, region_label(spec), int(mask.sum())))
+            support_mask |= mask
         log.info(f"Support: {int(support_mask.sum())} elements fixed")
     else:
-        log.info("No support mesh - using default left wall.")
+        log.info("No support regions - using default left wall.")
 
     return {
         "grid_shape": grid_shape,
@@ -244,36 +416,58 @@ def build_masks(cfg, out_dir):
     }
 
 
+def region_label(region):
+    """Short human-readable name for a region, for logs and errors."""
+    kind = region.get("kind") or "mesh"
+    if "mesh" in region:
+        return "%s '%s'" % (kind, os.path.basename(region["mesh"]))
+    if kind == "point":
+        return "point (%d)" % len(region.get("points") or [])
+    if kind == "curve":
+        return "curve (%d vertices)" % len(region.get("polyline") or [])
+    return kind
+
+
 def load_specs_from_cfg(cfg, out_dir):
-    """The load regions of a config as (mesh_path, force_vector) tuples -
-    config v2 "loads" list, or the v1 single-mesh keys."""
+    """The load regions of a config as typed region dicts (each with a
+    "force"). Reads the typed "loads" list, the older untyped one (no "kind",
+    classified from the mesh), or the v1 single-mesh keys."""
     if cfg.get("loads"):
-        return [(os.path.join(out_dir, spec["mesh"]), spec["force"])
-                for spec in cfg["loads"]]
+        return [dict(spec) for spec in cfg["loads"]]
     rel = cfg.get("load_mesh")
     if rel:
         d = np.asarray(cfg.get("force_direction", [0, -1, 0]), dtype=float)
         norm = np.linalg.norm(d)
         if norm > 1e-12:
             d = d / norm
-        return [(os.path.join(out_dir, rel),
-                 list(d * float(cfg.get("force_magnitude", 1.0))))]
+        return [{"mesh": rel,
+                 "force": list(d * float(cfg.get("force_magnitude", 1.0)))}]
     return []
 
 
-def voxelize_load_regions(load_specs, centers, elem_size, grid_shape):
+def support_specs_from_cfg(cfg):
+    """The support regions of a config as typed region dicts. Falls back to
+    the single merged "support_mesh" of pre-typed configs."""
+    if cfg.get("supports"):
+        return [dict(spec) for spec in cfg["supports"]]
+    rel = cfg.get("support_mesh")
+    return [{"mesh": rel}] if rel else []
+
+
+def voxelize_load_regions(load_specs, centers, coord_info, grid_shape, out_dir):
     """Voxelize each load region into its own mask (no error policy -
     the run treats zero-cell regions as fatal, the preview as a warning)."""
     regions = []
-    for i, (path, vec) in enumerate(load_specs):
-        mask = voxelize_surface(path, centers, elem_size)
-        mask = mask.reshape(grid_shape, order="F")
+    for i, spec in enumerate(load_specs):
+        mask, note = voxelize_region(spec, out_dir, centers, coord_info,
+                                     grid_shape)
         regions.append({
             "index": i,
-            "path": path,
-            "force": [float(c) for c in vec],
+            "label": region_label(spec),
+            "force": [float(c) for c in spec.get("force", [0, 0, -1])],
             "mask": mask,
             "n": int(mask.sum()),
+            "note": note,
         })
     return regions
 
@@ -366,7 +560,7 @@ def preview(cfg, out_dir):
     load_markers = []
     regions = voxelize_load_regions(
         load_specs_from_cfg(cfg, out_dir), centers,
-        masks["elem_size"], grid_shape
+        masks["coord_info"], grid_shape, out_dir
     )
     if not regions:
         warnings.append("no load regions - the solver would fall back to a "
@@ -376,15 +570,19 @@ def preview(cfg, out_dir):
         load_counts.append({
             "cells": reg["n"], "in_domain": n_in, "force": reg["force"],
         })
+        if reg["note"]:
+            warnings.append("load region %d (%s): %s"
+                            % (reg["index"], reg["label"], reg["note"]))
         if reg["n"] == 0:
             warnings.append(
-                "load region %d voxelizes to 0 cells - the run would FAIL. "
-                "Does it touch the domain? (The grid only covers the domain "
-                "bounding box.)" % reg["index"])
+                "load region %d (%s) voxelizes to 0 cells - the run would "
+                "FAIL. Does it touch the domain? (The grid only covers the "
+                "domain bounding box.)" % (reg["index"], reg["label"]))
         elif n_in == 0:
             warnings.append(
-                "load region %d does not touch the design domain - its "
-                "force would push on empty space" % reg["index"])
+                "load region %d (%s) does not touch the design domain - its "
+                "force would push on empty space"
+                % (reg["index"], reg["label"]))
         marker_mask = (reg["mask"] & active) if n_in else reg["mask"]
         b64, count, stride = _b64_centers(centers, marker_mask, cap=400)
         load_markers.append({
@@ -917,12 +1115,11 @@ def run(cfg, out_dir):
     load_mask_3d = None
     load_specs_cfg = cfg.get("loads")
     if load_specs_cfg:
-        # Config v2: per-region load meshes, each with its own force vector
+        # Config v2: per-region load geometry, each with its own force vector
         log.info(f"Voxelizing {len(load_specs_cfg)} load region(s)...")
-        specs = [(os.path.join(out_dir, spec["mesh"]), spec["force"])
-                 for spec in load_specs_cfg]
         force_field, load_mask_3d = build_force_field_multi(
-            specs, centers, elem_size, grid_shape
+            load_specs_from_cfg(cfg, out_dir), centers, coord_info,
+            grid_shape, out_dir
         )
     else:
         # Config v1: single joined load mesh + global direction/magnitude
@@ -948,6 +1145,16 @@ def run(cfg, out_dir):
     pv_stl = os.path.join(out_dir, "preview.stl")
     pv_meta = os.path.join(out_dir, "preview_meta.json")
 
+    # Opt-in frame archive: preview.stl is a rolling file, so watching a
+    # solve leaves nothing behind to animate elsewhere. Numbered by
+    # ITERATION, not by frame index, so the filenames stay meaningful when
+    # the run stops early or the frequency changes between runs.
+    keep_frames = bool(cfg.get("preview_keep_frames", False))
+    frames_dir = os.path.join(out_dir, "frames")
+    if live_preview and keep_frames:
+        os.makedirs(frames_dir, exist_ok=True)
+        log.info(f"Keeping preview frames in {frames_dir}")
+
     def preview_cb(loop, x):
         # Grasshopper parses this line: cells at/above the export
         # threshold = the volume of the geometry this run would output
@@ -966,6 +1173,9 @@ def run(cfg, out_dir):
         export_stl(x, tmp, threshold=threshold,
                    coord_info=coord_info, quiet=True)
         os.replace(tmp, pv_stl)
+        if keep_frames:
+            shutil.copyfile(
+                pv_stl, os.path.join(frames_dir, "frame_%04d.stl" % loop))
         with open(pv_meta + ".tmp", "w") as f:
             json.dump({"iter": loop}, f)
         os.replace(pv_meta + ".tmp", pv_meta)

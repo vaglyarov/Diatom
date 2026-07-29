@@ -118,7 +118,7 @@ import scriptcontext as sc
 
 # Defaults applied when `configure` is not connected (kept in sync with
 # the Diatom Configurator component).
-PV_OFF = {"enabled": False, "frequency": 10}
+PV_OFF = {"enabled": False, "frequency": 10, "keep_frames": False}
 GIF_OFF = {"enabled": False, "frequency": 5, "style": "isometric", "fps": 8}
 OPTION_DEFAULTS = {
     # rmin_units = minimum member size in MODEL UNITS; 0 = auto, which the
@@ -359,6 +359,7 @@ def _blank_state():
         "hist_obj": [],        # objective per iteration (from the log)
         "hist_vol": [],        # volume FRACTION per iteration (from the log)
         "hist_solid": [],      # thresholded solid CELL COUNT per iteration
+        "hist_time": [],       # seconds per iteration (drives the ETA)
         # for converting fractions into real material volume (parsed from
         # the run's own log + config, so they always match the run)
         "design_cells": None,  # designable cell count of the tracked run
@@ -776,6 +777,54 @@ def write_stl_dicts(mesh_dicts, stl_path):
     return True
 
 
+def region_has_geometry(r):
+    """True when a spec region carries something the runner can voxelize.
+    Points and curves have no faces, so a faces-only test would reject them."""
+    t = r.get("type")
+    if t == "point":
+        return bool(r.get("points"))
+    if t == "curve":
+        return len(r.get("polyline") or []) >= 2
+    return bool(r.get("faces"))
+
+
+def export_regions(regions, out_dir, prefix):
+    """Spec regions -> config entries, one per region.
+
+    Mesh-backed regions (surface/volume, and untyped ones from a pre-v2
+    component) get an STL each; points and curves travel inline as plain
+    coordinates, because STL has no way to carry them. A region's "force"
+    rides along when present, so entries stay paired with their vector even
+    if a region is dropped for having no geometry.
+    """
+    entries = []
+    for i, r in enumerate(regions):
+        t = r.get("type")
+        entry = None
+        if t == "point":
+            pts = r.get("points") or []
+            if pts:
+                entry = {"kind": "point", "points": pts}
+        elif t == "curve":
+            poly = r.get("polyline") or []
+            if len(poly) >= 2:
+                entry = {"kind": "curve", "polyline": poly}
+        else:
+            stl_name = "%s_%d.stl" % (prefix, i)
+            if write_stl_dicts([r], os.path.join(out_dir, stl_name)):
+                entry = {"mesh": stl_name}
+                # No "kind" for untyped legacy regions: the runner then
+                # classifies the mesh itself (closed -> volume).
+                if t in ("surface", "volume"):
+                    entry["kind"] = t
+        if entry is None:
+            continue
+        if r.get("force") is not None:
+            entry["force"] = [float(c) for c in r["force"]]
+        entries.append(entry)
+    return entries
+
+
 def read_stl(path):
     """Read an STL file (binary or ASCII) into an rg.Mesh."""
     mesh = rg.Mesh()
@@ -839,8 +888,11 @@ def export_scene(run_dir, model, opts, log):
     The same model spec drives the Diatom Model voxel preview, so both
     voxelize exactly the same scene. Returns (config, error_or_None)."""
     exported = {}
+    # Domain / voids / solids stay merged: they are always closed volumes and
+    # the runner treats each as one mask. Supports and loads are per-region,
+    # because each can now be a point, curve, surface or solid.
     for key, dicts in [
-        ("domain", [model["domain"]]), ("support", model["supports"]),
+        ("domain", [model["domain"]]),
         ("void", model["voids"]), ("solid", model["solids"]),
     ]:
         stl_name = key + "_mesh.stl"
@@ -848,17 +900,23 @@ def export_scene(run_dir, model, opts, log):
             exported[key + "_mesh"] = stl_name
             log("  exported %s (%d region(s))" % (key, len(dicts)))
 
-    load_entries = []
-    for i, entry in enumerate(model["loads"]):
-        stl_name = "load_mesh_%d.stl" % i
-        force = [float(c) for c in entry.get("force", [0, 0, -1])]
-        if write_stl_dicts([entry], os.path.join(run_dir, stl_name)):
-            load_entries.append({"mesh": stl_name, "force": force})
-            mag = (force[0] ** 2 + force[1] ** 2 + force[2] ** 2) ** 0.5
-            log("  exported load region %d (force [%.3g, %.3g, %.3g], "
-                "magnitude %.4g)" % (i, force[0], force[1], force[2], mag))
+    support_entries = export_regions(model["supports"], run_dir, "support_mesh")
+    log("  exported supports (%d region(s))" % len(support_entries))
+
+    load_entries = export_regions(model["loads"], run_dir, "load_mesh")
     if not load_entries:
         return None, "no valid load regions - check the Diatom Loads component"
+    total_force = 0.0
+    for i, entry in enumerate(load_entries):
+        force = entry.get("force", [0, 0, -1])
+        mag = (force[0] ** 2 + force[1] ** 2 + force[2] ** 2) ** 0.5
+        total_force += mag
+        log("  exported load region %d (%s, force [%.3g, %.3g, %.3g], "
+            "magnitude %.4g)"
+            % (i, entry.get("kind", "mesh"), force[0], force[1], force[2],
+               mag))
+    # Each region carries its FULL vector, so N regions apply N vectors.
+    log("  total applied force (sum of region magnitudes): %.4g" % total_force)
 
     pv = opts["live_preview"]
     gif = opts["gif"]
@@ -872,9 +930,11 @@ def export_scene(run_dir, model, opts, log):
         "rmin_units": float(opts["rmin_units"]),
         "rmin": float(opts["rmin"]),
         "maxloop": int(opts["maxloop"]), "tolx": float(opts["tolx"]),
+        "supports": support_entries,
         "loads": load_entries,
         "live_preview": bool(pv["enabled"]),
         "preview_frequency": int(pv["frequency"]),
+        "preview_keep_frames": bool(pv.get("keep_frames", False)),
         "save_gif": bool(gif["enabled"]),
         "gif_frequency": int(gif["frequency"]),
         "gif_style": str(gif["style"]),
@@ -1033,8 +1093,18 @@ def start_run(state, log, env, model, model_err, opts, opt_err):
     log("Rhino stays responsive - progress updates every ~1.5 s.")
 
 
+# Every field the runner writes per iteration. All but Obj/Vol are optional
+# so a run started by an older runner (or reattached from one) still parses.
+_NUM = r"[-+]?(?:inf|\d*\.?\d+(?:[eE][-+]?\d+)?)"
 ITER_RE = re.compile(
-    r"Iter\s+(\d+):\s+Obj=\s*([-\d.]+).*?Vol=\s*([-\d.]+)"
+    r"Iter\s+(?P<it>\d+):\s+Obj=\s*(?P<obj>" + _NUM + r")"
+    # The delta's label is "ΔObj" - matched as \S*Obj so the line still
+    # parses whatever the non-ASCII Δ decodes to on this machine.
+    r"(?:,\s*\S*Obj=\s*(?P<dobj>" + _NUM + r"))?"
+    r"[^\n]*?Vol=\s*(?P<vol>" + _NUM + r")"
+    r"(?:[^\n]*?change=\s*(?P<change>" + _NUM + r"))?"
+    r"(?:[^\n]*?dTopo=\s*(?P<dtopo>" + _NUM + r"))?"
+    r"(?:[^\n]*?time=\s*(?P<time>" + _NUM + r")\s*s)?"
 )
 # written once at run start by topo_runner.py; lets us turn the Vol=
 # fraction (mean density over DESIGN cells) into real material volume
@@ -1051,7 +1121,7 @@ def scan_progress(state):
     in the state for the `data` output."""
     log_path = os.path.join(state["run_dir"], "topo_runner.log")
     last = None
-    obj, vol, solid = [], [], []
+    obj, vol, solid, times = [], [], [], []
     if os.path.exists(log_path):
         try:
             with open(log_path, "r", errors="replace") as f:
@@ -1059,8 +1129,14 @@ def scan_progress(state):
                     m = ITER_RE.search(line)
                     if m:
                         last = m
-                        obj.append(float(m.group(2)))
-                        vol.append(float(m.group(3)))
+                        obj.append(float(m.group("obj")))
+                        vol.append(float(m.group("vol")))
+                        secs = m.group("time")
+                        if secs:
+                            try:
+                                times.append(float(secs))
+                            except ValueError:
+                                pass
                         continue
                     s = SOLID_RE.search(line)
                     if s:
@@ -1088,19 +1164,70 @@ def scan_progress(state):
     state["hist_obj"] = obj
     state["hist_vol"] = vol
     state["hist_solid"] = solid
+    state["hist_time"] = times
     return last, obj, vol
 
 
+# Iterations averaged for the per-iteration cost behind the ETA. Short
+# enough to track a solve that speeds up or slows down as the design
+# settles, long enough not to jump around on one noisy iteration.
+ETA_SAMPLES = 20
+
+
+def format_duration(seconds):
+    """'45s' / '5m 56s' / '1h 02m' - compact, for the ETA."""
+    seconds = int(max(0, round(seconds)))
+    if seconds < 60:
+        return "%ds" % seconds
+    if seconds < 3600:
+        return "%dm %02ds" % (seconds // 60, seconds % 60)
+    return "%dh %02dm" % (seconds // 3600, (seconds % 3600) // 60)
+
+
 def latest_progress(state):
-    """One-line progress string parsed from the runner's log file."""
+    """Multi-line progress readout parsed from the runner's log file."""
     last, _, _ = scan_progress(state)
     elapsed = time.time() - state["started"]
     clock = time.strftime("%M:%S", time.gmtime(elapsed))
-    if last:
-        return "Iter %s/%d | Obj=%s | Vol=%s | %s elapsed" % (
-            last.group(1), state["maxloop"], last.group(2), last.group(3), clock
-        )
-    return "starting up (voxelizing meshes...) | %s elapsed" % clock
+    if not last:
+        return "starting up (voxelizing meshes...) | %s elapsed" % clock
+
+    it = int(last.group("it"))
+    maxloop = int(state["maxloop"])
+
+    head = "Iter %d/%d | Obj=%s" % (it, maxloop, last.group("obj"))
+    dobj = last.group("dobj")
+    if dobj:
+        # iteration 1 logs -inf: there is no previous objective to difference
+        head += " | ΔObj=%s" % ("n/a" if "inf" in dobj else dobj)
+    head += " | Vol=%s" % last.group("vol")
+    if last.group("change"):
+        head += " | change=%s" % last.group("change")
+    lines = [head]
+
+    times = state.get("hist_time") or []
+    recent = times[-ETA_SAMPLES:]
+    if recent:
+        avg = sum(recent) / len(recent)
+        lines.append("Last iteration %.2fs (avg %.2fs over last %d) | "
+                     "%s elapsed" % (times[-1], avg, len(recent), clock))
+    else:
+        # a log from an older runner carries no per-iteration time; wall
+        # clock over iterations also counts voxelizing, so it reads slow
+        avg = elapsed / it if it else 0.0
+        lines.append("%s elapsed" % clock)
+
+    remaining = max(0, maxloop - it)
+    if avg > 0 and remaining:
+        eta = remaining * avg
+        finish = time.strftime("%H:%M",
+                               time.localtime(time.time() + eta))
+        # Upper bound by construction: the solve usually settles and stops
+        # well before maxloop, and nothing can predict which iteration that
+        # will be - hence "based on maxloop" rather than a flat estimate.
+        lines.append("≈ ETA based on maxloop: %s (≈ %s)"
+                     % (format_duration(eta), finish))
+    return "\n".join(lines)
 
 
 def check_live_preview(state):

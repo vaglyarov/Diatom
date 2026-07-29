@@ -19,7 +19,7 @@ from pytopo3d.visualization.display import display_3D
 # only the high end of a white->colour ramp built in display_3D, so changing
 # these swaps the hue without touching the density shading. The design itself
 # stays neutral grey (elements forced solid are part of it, at density 1.0).
-COLOR_OBSTACLE = "#F9B342"    # voids / keep-empty regions
+COLOR_OBSTACLE = "#FFC374"    # voids / keep-empty regions
 COLOR_LOAD = "#6580E1"
 COLOR_CONSTRAINT = "#F85549"  # supports
 
@@ -77,7 +77,10 @@ def create_frame(
         thresholds.append(0.5)
         colors.append(COLOR_OBSTACLE)
         labels.append("Obstacles")
-        alphas.append(0.3)  # Make obstacles transparent
+        # Fully opaque, like loads and constraints: a translucent voxel block
+        # stacks its own back faces and reads far darker and more saturated
+        # than the flat swatch in the legend.
+        alphas.append(1.0)
 
     # Add loads if provided
     if loads_array is not None:
@@ -95,6 +98,11 @@ def create_frame(
         labels.append("Constraints")
         alphas.append(0.9)
 
+    # Build the title with iteration and compliance info
+    title = f"Iteration: {iteration}"
+    if compliance is not None:
+        title += f" | Compliance: {compliance:.2f}"
+
     # Create the 3D visualization
     fig = display_3D(
         densities=arrays,
@@ -102,13 +110,8 @@ def create_frame(
         colors=colors,
         labels=labels,
         alphas=alphas,
+        title=title,
     )
-
-    # Add title with iteration and compliance info
-    title = f"Iteration: {iteration}"
-    if compliance is not None:
-        title += f" | Compliance: {compliance:.2f}"
-    plt.title(title)
 
     return fig
 

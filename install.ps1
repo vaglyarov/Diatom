@@ -191,6 +191,49 @@ if (-not (Test-Path $EnvPython)) {
         Write-Host "  All required packages are present."
     }
 }
+if (-not (Test-Path $EnvPython)) { throw "Environment creation did not produce a python at $EnvPython" }
+
+# imageio and pypardiso are NOT in $CorePkgs, because neither is required for
+# a solve to run. That means the top-up branch above never repairs them: an
+# environment made before Diatom needed them - or by hand - would be declared
+# healthy while the GIF component silently does nothing and every solve takes
+# the slow path. Fresh installs get both from environment-win.yml; these two
+# checks are what make the REUSED-environment path end up in the same state.
+# Same shape as install.sh, deliberately: the two installers should not
+# disagree about what a working environment contains.
+$ImageioOk = $false
+if (Test-Pkg "imageio") {
+    $ImageioOk = $true
+    Write-Host "  imageio already installed."
+} else {
+    Write-Host ""
+    Write-Host "  Diatom requires imageio to export animated GIFs of the"
+    Write-Host "  optimization (small download)."
+    Write-Host "  Without it, everything works except the GIF component."
+    if (Confirm-Step "Confirm to proceed with the installation.") {
+        & $CondaExe install -n $EnvName -c conda-forge -y imageio=2.37
+        if ($LASTEXITCODE -eq 0) { $ImageioOk = $true }
+    }
+}
+if (-not $ImageioOk) { Write-Host "  Skipping imageio - the GIF component will be unavailable." }
+
+# pypardiso is the fast direct solver on Windows and comes from pip, not
+# conda-forge (there is no conda-forge build). Needs pip in the environment,
+# which is why pip is a $CorePkgs entry.
+$PardisoOk = $false
+if (Test-Pkg "pypardiso") {
+    $PardisoOk = $true
+    Write-Host "  pypardiso already installed."
+} else {
+    Write-Host ""
+    Write-Host "  Diatom requires pypardiso for the fast solver."
+    Write-Host "  Without it, solves still work but take substantially longer."
+    if (Confirm-Step "Confirm to proceed with the installation.") {
+        & $EnvPython -m pip install "pypardiso<1"
+        if ($LASTEXITCODE -eq 0) { $PardisoOk = $true }
+    }
+}
+if (-not $PardisoOk) { Write-Host "  Skipping pypardiso - the solver will use the slower SciPy fallback." }
 
 # ── 3. record locations for the Grasshopper components ───────────────
 New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null

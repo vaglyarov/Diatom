@@ -50,9 +50,9 @@ def _add_axis_legend(ax, fig):
     fig : Figure
         The figure object
     """
-    # Create a small axis for the legend in the bottom right corner
-    # Use a smaller area and position it to not interfere with the title
-    legend_ax = fig.add_axes([0.75, 0.05, 0.2, 0.2], projection="3d")
+    # Bottom-left corner: the title and the colour legend own the top-left, so
+    # the triad anchors the opposite end of the same left-hand column.
+    legend_ax = fig.add_axes([0.02, 0.02, 0.18, 0.18], projection="3d")
 
     # Create short arrows for X, Y, Z with equal length
     # Start from origin point
@@ -141,6 +141,7 @@ def display_3D(
     common_threshold: Optional[float] = None,
     labels: Optional[Union[str, List[str]]] = None,
     alphas: Union[float, List[float]] = 0.9,
+    title: Optional[str] = None,
 ) -> Figure:
     """
     Display multiple 3D structures using Poly3DCollection with color gradients.
@@ -168,6 +169,10 @@ def display_3D(
         If a single float is provided and densities is a list, it will be used for all arrays.
         Use lower values for obstacles/non-design spaces (e.g., 0.3) and higher values for
         the design (e.g., 0.9) for better visualization.
+    title : str, optional
+        Text drawn at the top-left of the figure. Set here rather than through
+        ``plt.title`` because the axis triad is added last and would otherwise
+        become the current axes and swallow the title.
 
     Returns
     -------
@@ -354,9 +359,20 @@ def display_3D(
             plt.Rectangle((0, 0), 1, 1, fc=color, alpha=alpha, label=label)
         )
 
+    # Title and colour legend share the top-left corner, stacked; the legend
+    # drops a little when a title is present so the two never overlap.
+    if title is not None:
+        fig.text(0.02, 0.975, title, ha="left", va="top", fontsize=12)
+
     # Only show legend if we have multiple arrays
     if len(densities) > 1:
-        ax.legend(handles=legend_elements, loc="upper right", fontsize="small")
+        ax.legend(
+            handles=legend_elements,
+            loc="upper left",
+            fontsize="small",
+            bbox_to_anchor=(0.02, 0.93 if title is not None else 0.98),
+            bbox_transform=fig.transFigure,
+        )
 
     # Add colorbar for single array visualizations
     if len(densities) == 1:

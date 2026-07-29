@@ -314,7 +314,7 @@ def parse_supports_spec(spec_str):
     if err:
         return None, err
     regions = data.get("regions", [])
-    if not any(r.get("faces") for r in regions):
+    if not any(region_has_geometry(r) for r in regions):
         return None, "supports spec contains no support regions"
     return regions, None
 
@@ -327,7 +327,7 @@ def parse_loads_spec(spec_str):
     if err:
         return None, err
     regions = data.get("regions", [])
-    if not any(r.get("faces") for r in regions):
+    if not any(region_has_geometry(r) for r in regions):
         return None, "loads spec contains no load regions"
     return regions, None
 
@@ -369,14 +369,64 @@ def write_stl_dicts(mesh_dicts, stl_path):
     return True
 
 
+def region_has_geometry(r):
+    """True when a spec region carries something the runner can voxelize.
+    Points and curves have no faces, so a faces-only test would reject them."""
+    t = r.get("type")
+    if t == "point":
+        return bool(r.get("points"))
+    if t == "curve":
+        return len(r.get("polyline") or []) >= 2
+    return bool(r.get("faces"))
+
+
+def export_regions(regions, out_dir, prefix):
+    """Spec regions -> config entries, one per region.
+
+    Mesh-backed regions (surface/volume, and untyped ones from a pre-v2
+    component) get an STL each; points and curves travel inline as plain
+    coordinates, because STL has no way to carry them. A region's "force"
+    rides along when present, so entries stay paired with their vector even
+    if a region is dropped for having no geometry.
+    """
+    entries = []
+    for i, r in enumerate(regions):
+        t = r.get("type")
+        entry = None
+        if t == "point":
+            pts = r.get("points") or []
+            if pts:
+                entry = {"kind": "point", "points": pts}
+        elif t == "curve":
+            poly = r.get("polyline") or []
+            if len(poly) >= 2:
+                entry = {"kind": "curve", "polyline": poly}
+        else:
+            stl_name = "%s_%d.stl" % (prefix, i)
+            if write_stl_dicts([r], os.path.join(out_dir, stl_name)):
+                entry = {"mesh": stl_name}
+                # No "kind" for untyped legacy regions: the runner then
+                # classifies the mesh itself (closed -> volume).
+                if t in ("surface", "volume"):
+                    entry["kind"] = t
+        if entry is None:
+            continue
+        if r.get("force") is not None:
+            entry["force"] = [float(c) for c in r["force"]]
+        entries.append(entry)
+    return entries
+
+
 def export_preview_scene(pv_dir, model):
     """Write the geometry STLs + the preview config for `pv_dir`.
     Returns (config, error_or_None). Everything comes straight from the
     model spec, so the preview voxelizes exactly the solver's scene."""
     exported = {}
+    # Domain / voids / solids stay merged: they are always closed volumes and
+    # the runner treats each as one mask. Supports and loads are per-region,
+    # because each can now be a point, curve, surface or solid.
     for key, dicts in [
         ("domain", [model["domain"]]),
-        ("support", model["supports"]),
         ("void", model["voids"]),
         ("solid", model["solids"]),
     ]:
@@ -384,12 +434,8 @@ def export_preview_scene(pv_dir, model):
         if write_stl_dicts(dicts, os.path.join(pv_dir, stl_name)):
             exported[key + "_mesh"] = stl_name
 
-    load_entries = []
-    for i, entry in enumerate(model["loads"]):
-        stl_name = "load_mesh_%d.stl" % i
-        if write_stl_dicts([entry], os.path.join(pv_dir, stl_name)):
-            load_entries.append({"mesh": stl_name,
-                                 "force": entry.get("force", [0, 0, -1])})
+    support_entries = export_regions(model["supports"], pv_dir, "support_mesh")
+    load_entries = export_regions(model["loads"], pv_dir, "load_mesh")
     if not load_entries:
         return None, "no valid load regions - check the Diatom Loads component"
 
@@ -399,6 +445,7 @@ def export_preview_scene(pv_dir, model):
         "nelx": model["nelx"], "nely": model["nely"], "nelz": model["nelz"],
         "voxel_size": model["voxel_size"],
         "bounds_min": model["bounds_min"], "bounds_max": model["bounds_max"],
+        "supports": support_entries,
         "loads": load_entries,
     }
     config.update(exported)

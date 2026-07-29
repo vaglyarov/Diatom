@@ -106,15 +106,6 @@ def create_visualization(
     """
     plt.figure(figsize=figsize)
 
-    # Create visualization
-    fig = display_3D(
-        densities=arrays,
-        thresholds=thresholds,
-        colors=colors,
-        labels=labels,
-        alphas=alphas,
-    )
-
     # Set title
     if title is None:
         # Convert filename with underscores to a more readable title
@@ -123,7 +114,15 @@ def create_visualization(
         )
         title = f"{readable_name} - {experiment_name}"
 
-    plt.title(title)
+    # Create visualization
+    fig = display_3D(
+        densities=arrays,
+        thresholds=thresholds,
+        colors=colors,
+        labels=labels,
+        alphas=alphas,
+        title=title,
+    )
 
     # Save visualization
     if results_mgr:

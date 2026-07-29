@@ -95,7 +95,7 @@ def visualize_initial_setup(
     thresholds = [0.5, 0.5, 0.5]
     colors = [COLOR_OBSTACLE, COLOR_LOAD, COLOR_CONSTRAINT]
     labels = ["Obstacles", "Loads", "Constraints"]
-    alphas = [0.3, 0.9, 0.9]  # Make obstacles transparent
+    alphas = [1.0, 0.9, 0.9]  # Obstacles opaque, so their colour reads true
 
     boundary_viz_path = create_visualization(
         arrays=arrays_to_visualize,
@@ -161,7 +161,7 @@ def visualize_final_result(
     combined_thresholds = [disp_thres, 0.5, 0.5, 0.5]
     combined_colors = ["gray", COLOR_OBSTACLE, COLOR_LOAD, COLOR_CONSTRAINT]
     combined_labels = ["Optimized Design", "Obstacles", "Loads", "Constraints"]
-    combined_alphas = [0.9, 0.3, 0.9, 0.9]  # Make obstacles transparent
+    combined_alphas = [0.9, 1.0, 0.9, 0.9]  # Obstacles opaque, colour reads true
 
     combined_viz_path = create_visualization(
         arrays=combined_arrays,

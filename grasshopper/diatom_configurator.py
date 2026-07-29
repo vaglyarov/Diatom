@@ -82,7 +82,7 @@ INPUT_HINTS = {
 }
 
 # Fallbacks when the Live Preview / GIF Export components are not wired.
-PV_OFF = {"enabled": False, "frequency": 10}
+PV_OFF = {"enabled": False, "frequency": 10, "keep_frames": False}
 GIF_OFF = {"enabled": False, "frequency": 5, "style": "isometric", "fps": 8}
 
 
@@ -198,20 +198,20 @@ try:
     # Whether rmin is sane depends on the voxel size, which lives on the
     # Diatom Model, not here - so the real check happens in the runner
     # (resolve_rmin) and is reported in the solver status.
-    if options["rmin_units"] <= 0.0:
-        add_warning(
-            "rmin = 0 (auto): the filter radius follows the grid at 1.5 "
-            "voxels, so changing the voxel size also changes the structure "
-            "you get, not just how finely it is resolved. Set rmin to a "
-            "minimum member size in model units for results that hold their "
-            "shape across resolutions."
-        )
+    #
+    # rmin = 0 is a legitimate choice, not a mistake, so it is NOT a runtime
+    # warning - the trade-off is spelled out in the log below instead.
 
     settings = json.dumps(options)
 
     log("settings ready:")
-    log("  rmin = %s" % ("auto (1.5 voxels)" if options["rmin_units"] <= 0
-                         else "%.4g model units" % options["rmin_units"]))
+    if options["rmin_units"] <= 0:
+        log("  rmin = auto (1.5 voxels) - the filter radius follows the "
+            "grid, so changing voxel_size also changes the structure you "
+            "get, not just how finely it is resolved. Set rmin in model "
+            "units for results that hold their shape across resolutions.")
+    else:
+        log("  rmin = %.4g model units" % options["rmin_units"])
     for k in ("volfrac", "penal", "maxloop", "tolx",
               "iso_threshold", "remove_islands", "symmetry", "bake"):
         log("  %s = %s" % (k, options[k]))

@@ -6,13 +6,25 @@
 # region gets all its nodes fixed.
 #
 # INPUTS (add via ZUI zoom, rename; set type hint + access as noted):
-#   geometry   Mesh/Brep, LIST   Fixed (anchored) regions
+#   geometry   NO type hint, LIST   Fixed (anchored) regions
+#
+# GEOMETRY TYPES: `geometry` takes points, curves, surfaces, meshes and
+# solids, mixed freely in one list. ONE item is ONE region, and the region
+# type follows the item's dimension:
+#   point / point cloud  -> 1 voxel per point
+#   curve / line         -> a 1-voxel-wide line
+#   surface / open brep  -> a 1-voxel-thick shell
+#   CLOSED brep or mesh  -> the whole enclosed volume
+# To anchor only the skin of a closed shape, feed its faces in separately.
+# Unlike loads, supports carry no magnitude, so regions simply union.
 #
 # OUTPUTS:
 #   supports   str - connect to the Diatom Model `supports` input
 #
 # SETUP CHECKLIST:
-#   • geometry: Type hint Mesh, Brep, or GeometryBase; Access = LIST.
+#   • geometry: Type hint "No type hint"; Access = LIST. A Brep or Mesh hint
+#     makes Grasshopper cast before this script runs, which silently drops
+#     points and curves - clear it on components made before spec v2.
 #   • This component holds no state - it just recomputes the spec string.
 #
 # MIGRATING AN OLDER "Diatom Supports" ON THE CANVAS:
@@ -24,17 +36,21 @@
 import json
 
 import System
+import Rhino
 import Rhino.Geometry as rg
 import rhinoscriptsyntax as rs
 import Grasshopper
 
 SPEC_NAME = "diatom_supports"
+SPEC_VERSION = 2   # v2 = typed regions (point/curve/surface/volume)
 
 # Tooltips for the input params (hover text). Applied on every run, so a
 # rebuilt component picks them up automatically.
 INPUT_HINTS = {
-    "geometry": "Fixed/anchored regions - Mesh/Brep list. Grid cells "
-                "touching these regions are fully fixed. Only the part "
+    "geometry": "Fixed/anchored regions - points, curves, surfaces, meshes "
+                "or solids, mixed freely. ONE item is ONE region: a point "
+                "fixes 1 voxel, a curve a 1-voxel line, a surface a 1-voxel "
+                "shell, a CLOSED solid its whole interior. Only the part "
                 "intersecting the design domain matters. Required.",
 }
 
@@ -76,62 +92,115 @@ def describe_input(x):
         return "unknown"
 
 
-def to_meshes(items):
-    """Convert Mesh/Brep inputs (item or list) into a list of rg.Mesh."""
-    if items is None:
-        return []
-    if isinstance(items, (list, tuple)):
-        items = list(items)
-    elif isinstance(items, str):
-        items = [items]
-    else:
-        # .NET collections from list-access inputs are iterable but are not
-        # Python lists - expand them; single items fall through to a 1-list
-        try:
-            items = list(items)
-        except TypeError:
-            items = [items]
-    meshes = []
-    for g in items:
-        if g is None:
-            continue
-        # Inputs with no type hint pass geometry as a Guid pointing into the
-        # Grasshopper document - resolve it to actual geometry first
-        if isinstance(g, System.Guid):
-            g = rs.coercegeometry(g)
-        elif isinstance(g, str):
-            try:
-                g = rs.coercegeometry(System.Guid(g))
-            except Exception:
-                g = None
-        # Unwrap Grasshopper goo containers (GH_Brep, GH_Mesh, ...)
-        if g is not None and not isinstance(g, rg.GeometryBase) and hasattr(g, "Value"):
-            g = g.Value
-        if g is None:
-            continue
-        if isinstance(g, rg.Mesh):
-            meshes.append(g)
-        else:
-            brep = None
-            if isinstance(g, rg.Brep):
-                brep = g
-            elif isinstance(g, (rg.Surface, rg.Extrusion)):
-                brep = g.ToBrep()
-            elif hasattr(g, "ToBrep"):
-                try:
-                    brep = g.ToBrep()
-                except Exception:
-                    brep = None
-            if brep is not None:
-                # CreateFromBrep returns one mesh per face - join them so
-                # each input item stays ONE region
-                mp = rg.MeshingParameters.Default
-                joined = rg.Mesh()
-                for m in rg.Mesh.CreateFromBrep(brep, mp) or []:
-                    joined.Append(m)
-                if joined.Faces.Count > 0:
-                    meshes.append(joined)
-    return meshes
+# ── geometry classification (kept verbatim in Loads and Supports) ─────────
+#
+# ONE input item is ONE region, and a region's TYPE follows the dimension of
+# the geometry, so mixed lists just work - no mode switch to set:
+#
+#   Point / Point3d       -> "point"    exactly 1 grid cell
+#   PointCloud            -> "point"    ONE region holding all its points
+#   Curve / Line          -> "curve"    a 1-cell-wide line
+#   Surface / open Brep   -> "surface"  a 1-cell-thick shell
+#   open Mesh             -> "surface"
+#   closed Brep / Mesh    -> "volume"   the filled interior
+#
+# Closed means solid. To act on only the skin of a closed shape, feed its
+# faces in individually. A closed shape thinner than one grid cell contains
+# no cell centers at all, so the runner falls back to the surface rule for
+# it - squished boxes used as sheets keep working.
+
+CURVE_FALLBACK_SEGMENTS = 200
+# Cap on serialized polyline vertices. ToPolyline works to DOCUMENT
+# tolerance, which is far finer than the grid needs - a plain circle comes
+# out at 500+ vertices. The runner re-samples every segment to half a voxel
+# anyway, so only chord DEVIATION matters here, and this cap keeps a
+# pathological curve from bloating the spec string.
+MAX_CURVE_VERTICES = 2000
+
+
+def _doc_tolerances():
+    """(absolute, angle) document tolerances, with safe defaults."""
+    try:
+        doc = Rhino.RhinoDoc.ActiveDoc
+        return (float(doc.ModelAbsoluteTolerance),
+                float(doc.ModelAngleToleranceRadians))
+    except Exception:
+        return 0.001, 0.0174532925
+
+
+def _pt(p):
+    return [round(float(p.X), 6), round(float(p.Y), 6), round(float(p.Z), 6)]
+
+
+def _decimate(poly, crv):
+    """Thin an over-dense polyline back to MAX_CURVE_VERTICES."""
+    if len(poly) <= MAX_CURVE_VERTICES:
+        return poly
+    try:
+        ts = crv.DivideByCount(MAX_CURVE_VERTICES - 1, True)
+        if ts:
+            return [_pt(crv.PointAt(t)) for t in ts]
+    except Exception:
+        pass
+    step = int(len(poly) / float(MAX_CURVE_VERTICES)) + 1
+    thinned = poly[::step]
+    if thinned[-1] != poly[-1]:
+        thinned.append(poly[-1])
+    return thinned
+
+
+def curve_to_polyline(crv):
+    """A world-space polyline following `crv` to document tolerance.
+
+    Deliberately coarse: the component cannot know the voxel size (that
+    lives on Diatom Model), so the runner is what densifies this to half a
+    grid cell. Only the chord DEVIATION matters here, not the spacing.
+    """
+    tol, ang = _doc_tolerances()
+    try:
+        if crv.IsLinear(tol):
+            return [_pt(crv.PointAtStart), _pt(crv.PointAtEnd)]
+    except Exception:
+        pass
+    try:
+        ok, pl = crv.TryGetPolyline()
+        if ok and pl is not None and pl.Count >= 2:
+            return _decimate([_pt(p) for p in pl], crv)
+    except Exception:
+        pass
+    try:
+        pc = crv.ToPolyline(tol, ang, 0.0, 0.0)
+        if pc is not None:
+            pl = pc.ToPolyline()
+            if pl is not None and pl.Count >= 2:
+                return _decimate([_pt(p) for p in pl], crv)
+    except Exception:
+        pass
+    # last resort: even division always produces something usable
+    try:
+        ts = crv.DivideByCount(CURVE_FALLBACK_SEGMENTS, True)
+        if ts:
+            return [_pt(crv.PointAt(t)) for t in ts]
+    except Exception:
+        pass
+    return [_pt(crv.PointAtStart), _pt(crv.PointAtEnd)]
+
+
+def brep_to_mesh(brep):
+    """Join a Brep's per-face render meshes into one mesh, so each input
+    item stays ONE region.
+
+    NOT MeshingParameters.Default: its adaptive refinement explodes on
+    thin/near-degenerate solids (a squished box meant to act as a sheet can
+    mesh to 90k+ triangles from 6), which then blows up RAM in the voxelizer
+    subprocess. FastRenderMesh's fixed-density meshing is immune to that and
+    plenty accurate at voxel-grid resolution.
+    """
+    joined = rg.Mesh()
+    for m in rg.Mesh.CreateFromBrep(
+            brep, rg.MeshingParameters.FastRenderMesh) or []:
+        joined.Append(m)
+    return joined if joined.Faces.Count > 0 else None
 
 
 def mesh_to_dict(mesh):
@@ -139,8 +208,7 @@ def mesh_to_dict(mesh):
     m = mesh.DuplicateMesh()
     m.Faces.ConvertQuadsToTriangles()
     m.Compact()
-    verts = [[round(p.X, 6), round(p.Y, 6), round(p.Z, 6)]
-             for p in m.Vertices.ToPoint3dArray()]
+    verts = [_pt(p) for p in m.Vertices.ToPoint3dArray()]
     faces = []
     for i in range(m.Faces.Count):
         f = m.Faces[i]
@@ -148,22 +216,155 @@ def mesh_to_dict(mesh):
     return {"vertices": verts, "faces": faces}
 
 
+def _resolve(g):
+    """Unwrap one raw input item down to Rhino geometry (or None)."""
+    if g is None:
+        return None
+    # With no type hint, document geometry arrives as a Guid
+    if isinstance(g, System.Guid):
+        return rs.coercegeometry(g)
+    if isinstance(g, str):
+        try:
+            return rs.coercegeometry(System.Guid(g))
+        except Exception:
+            return None
+    # Unwrap Grasshopper goo containers (GH_Point, GH_Curve, GH_Brep, ...)
+    if not isinstance(g, rg.GeometryBase) and hasattr(g, "Value"):
+        g = g.Value
+    return g
+
+
+def as_item_list(items):
+    """Normalize a LIST-access input into a plain Python list."""
+    if items is None:
+        return []
+    if isinstance(items, (list, tuple)):
+        return list(items)
+    if isinstance(items, str):
+        return [items]
+    # .NET collections from list-access inputs are iterable but are not
+    # Python lists - expand them; single items fall through to a 1-list
+    try:
+        return list(items)
+    except TypeError:
+        return [items]
+
+
+def classify_geometry(items, log_fn=None):
+    """Mixed geometry -> typed region dicts, ONE per input item."""
+    regions = []
+    for g in as_item_list(items):
+        g = _resolve(g)
+        if g is None:
+            continue
+
+        # points ------------------------------------------------------
+        if isinstance(g, rg.Point3d):
+            regions.append({"type": "point", "points": [_pt(g)]})
+            continue
+        if isinstance(g, rg.Point):
+            regions.append({"type": "point", "points": [_pt(g.Location)]})
+            continue
+        if isinstance(g, rg.PointCloud):
+            pts = [_pt(p) for p in (g.GetPoints() or [])]
+            if pts:
+                regions.append({"type": "point", "points": pts})
+            continue
+
+        # curves ------------------------------------------------------
+        if isinstance(g, rg.Line):
+            regions.append({"type": "curve",
+                            "polyline": [_pt(g.From), _pt(g.To)]})
+            continue
+        if isinstance(g, rg.Polyline):
+            if g.Count >= 2:
+                regions.append({"type": "curve",
+                                "polyline": [_pt(p) for p in g]})
+            continue
+        if isinstance(g, rg.Curve):
+            poly = curve_to_polyline(g)
+            if len(poly) >= 2:
+                regions.append({"type": "curve", "polyline": poly})
+            continue
+
+        # surfaces and solids -----------------------------------------
+        if isinstance(g, rg.Mesh):
+            entry = mesh_to_dict(g)
+            entry["type"] = "volume" if g.IsClosed else "surface"
+            regions.append(entry)
+            continue
+
+        brep = None
+        if isinstance(g, rg.Brep):
+            brep = g
+        elif isinstance(g, (rg.Surface, rg.Extrusion)):
+            try:
+                brep = g.ToBrep()
+            except Exception:
+                brep = None
+        elif hasattr(g, "ToBrep"):
+            try:
+                brep = g.ToBrep()
+            except Exception:
+                brep = None
+        if brep is not None:
+            mesh = brep_to_mesh(brep)
+            if mesh is not None:
+                entry = mesh_to_dict(mesh)
+                entry["type"] = "volume" if brep.IsSolid else "surface"
+                regions.append(entry)
+                continue
+
+        if log_fn:
+            log_fn("skipped an input of type %s - not a point, curve, "
+                   "surface, mesh or solid" % type(g).__name__)
+    return regions
+
+
+def describe_regions(regions):
+    """'2 point, 1 curve, 3 volume' - for the component log."""
+    counts = {}
+    for r in regions:
+        counts[r["type"]] = counts.get(r["type"], 0) + 1
+    return ", ".join("%d %s" % (counts[k], k)
+                     for k in ("point", "curve", "surface", "volume")
+                     if k in counts) or "none"
+
+
+def describe_region_size(region):
+    """'point (1)', 'curve (12 vertices)', 'surface (340 faces)'."""
+    t = region.get("type", "?")
+    if t == "point":
+        return "point (%d)" % len(region.get("points") or [])
+    if t == "curve":
+        return "curve (%d vertices)" % len(region.get("polyline") or [])
+    return "%s (%d faces)" % (t, len(region.get("faces") or []))
+
+
+def to_regions(items):
+    """Classify mixed geometry into typed region dicts. ONE item = ONE region."""
+    return classify_geometry(items, log)
+
+
 try:
     apply_input_hints(INPUT_HINTS)
-    support_meshes = to_meshes(geometry)
+    regions = to_regions(geometry)
 
-    if not support_meshes:
-        add_error("no support geometry - connect at least one Mesh/Brep to "
-                  "`geometry` (received: %s)" % describe_input(geometry))
+    if not regions:
+        add_error("no support geometry - connect at least one point, curve, "
+                  "surface, mesh or solid to `geometry` (received: %s). If "
+                  "the input has a type hint set, clear it so mixed geometry "
+                  "can get through." % describe_input(geometry))
     else:
-        regions = [mesh_to_dict(m) for m in support_meshes]
         supports = json.dumps({
             "spec": SPEC_NAME,
-            "version": 1,
+            "version": SPEC_VERSION,
             "regions": regions,
         })
-        log("supports spec ready: %d region(s), %s faces total"
-            % (len(regions), format(sum(len(r["faces"]) for r in regions), ",")))
+        for i, r in enumerate(regions):
+            log("region %d: %s" % (i, describe_region_size(r)))
+        log("supports spec ready: %d region(s) [%s]"
+            % (len(regions), describe_regions(regions)))
 
 except Exception as e:
     import traceback

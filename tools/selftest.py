@@ -101,8 +101,9 @@ def check_imports():
 
 
 def write_test_model(d, extra=None):
-    """A box domain, a support slab at x-min and a load slab at x-max -
-    the same three region kinds a real definition feeds the solver."""
+    """A box domain with a support slab at x-min and three load regions at
+    x-max - one of every geometry kind the components can now emit (solid,
+    curve, point), so a fresh install exercises each voxelization rule."""
     import trimesh
 
     def box(extents, translate):
@@ -113,7 +114,7 @@ def write_test_model(d, extra=None):
     box([10.0, 4.0, 4.0], [5.0, 2.0, 2.0]).export(
         os.path.join(d, "domain_mesh.stl"))
     box([0.4, 4.0, 4.0], [0.2, 2.0, 2.0]).export(
-        os.path.join(d, "support_mesh.stl"))
+        os.path.join(d, "support_mesh_0.stl"))
     box([0.4, 4.0, 4.0], [9.8, 2.0, 2.0]).export(
         os.path.join(d, "load_mesh_0.stl"))
 
@@ -124,8 +125,15 @@ def write_test_model(d, extra=None):
         "voxel_size": 1.0,
         "volfrac": 0.3,
         "domain_mesh": "domain_mesh.stl",
-        "support_mesh": "support_mesh.stl",
-        "loads": [{"mesh": "load_mesh_0.stl", "force": [0.0, 0.0, -1.0]}],
+        "supports": [{"kind": "volume", "mesh": "support_mesh_0.stl"}],
+        "loads": [
+            {"kind": "volume", "mesh": "load_mesh_0.stl",
+             "force": [0.0, 0.0, -1.0]},
+            {"kind": "curve", "polyline": [[9.5, 0.5, 3.5], [9.5, 3.5, 3.5]],
+             "force": [0.0, 0.0, -1.0]},
+            {"kind": "point", "points": [[9.5, 2.0, 0.5]],
+             "force": [0.0, 0.0, -1.0]},
+        ],
     }
     if extra:
         cfg.update(extra)
@@ -185,14 +193,22 @@ def check_pipeline():
         die("The test box voxelized to 0 cells - the mesh geometry engine "
             "is not working correctly.", MISSING_HINT)
     if not counts.get("support"):
-        die("The test supports voxelized to 0 cells - the nearest-surface "
+        die("The test supports voxelized to 0 cells - the containment "
             "query is not working correctly.", MISSING_HINT)
     loads = counts.get("loads") or []
-    if not loads or not loads[0].get("cells"):
-        die("The test load region voxelized to 0 cells - the "
-            "nearest-surface query is not working correctly.", MISSING_HINT)
-    ok("test model voxelizes correctly (%d cells, %d fixed, %d loaded)"
-       % (counts["active"], counts["support"], loads[0]["cells"]))
+    if len(loads) != 3 or not all(ld.get("cells") for ld in loads):
+        die("The test load regions did not all voxelize - the solid, curve "
+            "and point rules are not all working correctly.", MISSING_HINT)
+    # A point must land on exactly one cell: that is the whole reason the
+    # typed rules exist, so a regression here should fail the install check.
+    if loads[2]["cells"] != 1:
+        die("The test point load voxelized to %d cells instead of 1 - the "
+            "point rule is not working correctly." % loads[2]["cells"],
+            MISSING_HINT)
+    ok("test model voxelizes correctly (%d cells, %d fixed, "
+       "loads solid/curve/point = %d/%d/%d)"
+       % (counts["active"], counts["support"],
+          loads[0]["cells"], loads[1]["cells"], loads[2]["cells"]))
 
 
 def check_linear_solver():
