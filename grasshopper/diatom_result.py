@@ -114,6 +114,35 @@ def get_state():
     return st
 
 
+# Each entry in rx_cache is a FULL result mesh, and the state dict lives in
+# sc.sticky for the whole Rhino session. Exploring a dozen thresholds on a
+# dense result would otherwise keep every one of those meshes alive until
+# Rhino quits. Eight is small enough to bound that, and large enough that
+# flipping back and forth between a few thresholds still answers instantly.
+# The cache is per-run anyway - it is emptied whenever the wired result
+# changes - so this only bounds a single run's exploration.
+RX_CACHE_LIMIT = 8
+
+
+def rx_cache_get(state, key):
+    """Cached mesh for `key`, promoted to most-recently-used."""
+    cache = state["rx_cache"]
+    mesh = cache.get(key)
+    if mesh is not None:
+        # dicts preserve insertion order, so re-inserting moves it to the end
+        cache[key] = cache.pop(key)
+    return mesh
+
+
+def rx_cache_put(state, key, mesh):
+    """Cache `mesh` against `key`, dropping least-recently-used entries."""
+    cache = state["rx_cache"]
+    cache.pop(key, None)
+    cache[key] = mesh
+    while len(cache) > RX_CACHE_LIMIT:
+        cache.pop(next(iter(cache)))
+
+
 def schedule_recheck(ms=900):
     """Ask Grasshopper to re-run this component in `ms` milliseconds."""
     gh_doc = ghenv.Component.OnPingDocument()
@@ -419,7 +448,7 @@ def poll_reexport(state, res, t):
                 meta = json.load(f)
             if meta.get("status") == "done" and os.path.exists(meta.get("stl") or ""):
                 mesh = read_stl(meta["stl"])
-                state["rx_cache"][round(float(meta["threshold"]), 4)] = mesh
+                rx_cache_put(state, round(float(meta["threshold"]), 4), mesh)
             else:
                 err = str(meta.get("error", "unknown"))
         except Exception as e:
@@ -429,7 +458,8 @@ def poll_reexport(state, res, t):
             state["disp_note"] = "re-export failed: %s" % err
             return fallback, state["disp_note"]
         schedule_recheck(200)  # let handle_display pick the cache up
-        return state["rx_cache"].get(round(t, 4), fallback), None
+        fresh = rx_cache_get(state, round(t, 4))
+        return (fresh if fresh is not None else fallback), None
 
     if state.get("rx_failed_t") == round(t, 4):
         # don't relaunch a failing threshold forever - nudge the slider
@@ -489,7 +519,7 @@ def handle_display(state, res, mode, t):
                               else "run STL not found: %s" % res.get("stl"))
         return geo, state["disp_note"]
 
-    cached = state["rx_cache"].get(round(t, 4))
+    cached = rx_cache_get(state, round(t, 4))
     if cached is not None:
         state["disp_key"] = key
         state["disp_geo"] = cached
