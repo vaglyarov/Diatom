@@ -261,6 +261,78 @@ def check_linear_solver():
     ok("linear solver is accurate (%s, residual %.1e)" % (name, residual))
 
 
+def check_load_direction():
+    """Prove a load pushes in the direction it was given.
+
+    Every other check here would pass with the world x and y force
+    components swapped: the solve converges, the residual is small, a mesh
+    comes out. It is simply braced along the wrong axis - the single nastiest
+    class of bug this project can have, because nothing in the output looks
+    wrong. A release shipped with exactly that defect, so it is asserted now.
+
+    The probe is a cantilever long in x with a SQUARE y-z cross-section.
+    Physics fixes the ranking regardless of mesh or material: pushing along
+    the beam's length is axial and far stiffer than bending it, and a square
+    section bends identically about y and z. So
+        compliance(x) << compliance(y) == compliance(z)
+    Any axis permutation breaks one of those two relations.
+    """
+    import numpy as np
+    import scipy.sparse as sp
+    from scipy.sparse.linalg import spsolve
+    from pytopo3d.utils.stiffness import lk_H8
+    from pytopo3d.utils.assembly import build_edof, build_force_vector, build_supports
+
+    nelx, nely, nelz = 12, 3, 3           # long in x, square in y-z
+    nele = nelx * nely * nelz
+    ndof = 3 * (nelx + 1) * (nely + 1) * (nelz + 1)
+    KE = lk_H8(0.3)
+    _, iK, jK = build_edof(nelx, nely, nelz)
+
+    support = np.zeros((nely, nelx, nelz), dtype=bool); support[:, 0, :] = True
+    tip = np.zeros((nely, nelx, nelz), dtype=bool); tip[:, -1, :] = True
+    freedofs, _ = build_supports(nelx, nely, nelz, ndof, support)
+
+    K = sp.coo_matrix((np.kron(np.ones(nele), KE.ravel()), (iK - 1, jK - 1)),
+                      shape=(ndof, ndof)).tocsr()
+    Kff = K[freedofs, :][:, freedofs]
+
+    c = {}
+    for comp, name in ((0, "x"), (1, "y"), (2, "z")):
+        ff = np.zeros((nely, nelx, nelz, 3))
+        ff[tip, comp] = 1.0 / int(tip.sum())
+        F = build_force_vector(nelx, nely, nelz, ndof, ff)
+        U = np.zeros(ndof)
+        with quiet_console():
+            U[freedofs] = spsolve(Kff, F[freedofs])
+        c[name] = float(F @ U)
+
+    if not all(np.isfinite(v) and v > 0 for v in c.values()):
+        die("The load-direction check produced a non-physical compliance "
+            "(x=%.4g y=%.4g z=%.4g)." % (c["x"], c["y"], c["z"]),
+            MISSING_HINT)
+
+    # Square section: bending about y and z must match to within 1%.
+    if abs(c["y"] - c["z"]) / max(c["y"], c["z"]) > 0.01:
+        die("Loads along y and z give different stiffness (%.4g vs %.4g) on a "
+            "SQUARE cross-section, which is physically impossible."
+            % (c["y"], c["z"]),
+            "A world axis is mapped to the wrong grid axis, so solves are "
+            "optimized for a load pointing somewhere other than where it was "
+            "drawn. See build_force_vector's axis-convention note.")
+
+    # Axial must be dramatically stiffer than bending; measured ~0.012 here.
+    if c["x"] > 0.2 * min(c["y"], c["z"]):
+        die("A load along the beam's LENGTH is not stiffer than bending it "
+            "(axial %.4g vs bending %.4g)." % (c["x"], min(c["y"], c["z"])),
+            "The world x force component is not reaching the x direction, so "
+            "any model loaded sideways is braced along the wrong axis. See "
+            "build_force_vector's axis-convention note.")
+
+    ok("loads act along the axis they are given "
+       "(axial/bending stiffness ratio %.3f)" % (c["x"] / c["z"]))
+
+
 def check_solve():
     """Run a real optimization, not just the voxelizer.
 
@@ -387,6 +459,7 @@ if __name__ == "__main__":
     check_imports()
     check_pipeline()
     check_linear_solver()
+    check_load_direction()
     check_solve()
     check_export()
     check_optional()

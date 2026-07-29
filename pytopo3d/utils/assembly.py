@@ -74,11 +74,28 @@ def build_force_vector(
                 f"but expected {expected_shape}"
             )
 
+        # AXIS CONVENTION - do not "simplify" this reorder away.
+        #
+        # The grid is indexed (nely, nelx, nelz), and callers pass world
+        # forces as [Fx, Fy, Fz] where x is the nelx direction. But the DOF
+        # numbering built by build_edof() pairs DOF component 0 with array
+        # AXIS 0 (the nely direction) and component 1 with axis 1 (nelx) -
+        # see the note in build_edof. So the world x/y components have to be
+        # exchanged on the way into the DOF vector.
+        #
+        # Without this, a load specified along world +X is applied along
+        # world +Y and vice versa: the solve still converges and the mesh
+        # still looks plausible, it is simply braced in the wrong direction.
+        # Verified against an element patch test and an analytic cantilever
+        # (a beam long in x must be far stiffer axially than in bending).
+        # Component 2 (z) maps straight through and is unaffected.
+        dof_order = np.array([1, 0, 2])
+
         # Iterate through each element and distribute its force to its 8 nodes
         for elz in range(nelz):
             for elx in range(nelx):
                 for ely in range(nely):
-                    element_force = force_field[ely, elx, elz, :]
+                    element_force = force_field[ely, elx, elz, dof_order]
 
                     # Skip if force is zero for this element
                     if not np.any(element_force):
@@ -256,6 +273,17 @@ def build_edof(
     edofMat maps element number to its 24 global DOFs (8 nodes * 3 DOFs/node).
     iK, jK provide the row and column indices for assembling the global
     stiffness matrix K in sparse COO format.
+
+    AXIS CONVENTION - the local node ordering below pairs DOF component 0
+    with array AXIS 0 (nely) and component 1 with axis 1 (nelx). Callers that
+    map array axis 1 to world X (as topo_runner.get_element_centers does)
+    therefore have world x/y exchanged relative to the DOF components, and
+    must reorder any DIRECTIONAL quantity crossing this boundary -
+    build_force_vector does exactly that. Scalars (compliance) and the
+    support mask (which fixes all three DOFs at once) are unaffected.
+    Verified by patch test: imposing uniform strain along array axis 0 using
+    DOF component 0 returns the uniaxial energy 0.5*C1111*V, not the shear
+    energy, confirming component 0 follows axis 0.
 
     Parameters
     ----------
