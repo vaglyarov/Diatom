@@ -400,6 +400,8 @@ def build_masks(cfg, out_dir):
             log.info("Support region %d (%s): %d elements"
                      % (i, region_label(spec), int(mask.sum())))
             support_mask |= mask
+        # No error policy here, same as voxelize_load_regions: the run treats
+        # a zero-cell result as fatal (see run()), the preview as a warning.
         log.info(f"Support: {int(support_mask.sum())} elements fixed")
     else:
         log.info("No support regions - using default left wall.")
@@ -1104,6 +1106,22 @@ def run(cfg, out_dir):
     solid_mask = masks["solid_mask"]
     support_mask_3d = masks["support_mask"]
 
+    # Supports that voxelize to nothing are FATAL, exactly like loads.
+    # build_supports() treats an all-False mask as "no supports given" and
+    # silently clamps the entire x-min wall instead: the solve then completes,
+    # reports success and returns a structure anchored somewhere the user
+    # never asked for. An empty `supports` list is a different, legitimate
+    # case - that reaches here as None and keeps the documented default.
+    if support_mask_3d is not None and not support_mask_3d.any():
+        raise RuntimeError(
+            "Every support region voxelized to 0 elements - they are outside "
+            "the domain bounding box, or smaller than one grid cell. Move "
+            "them onto the domain, enlarge them, or decrease voxel_size. "
+            "(Refusing to continue: the solver would otherwise fix the whole "
+            "x-min wall instead and return a structure anchored in the wrong "
+            "place.)"
+        )
+
     # Grasshopper parses this line to convert the per-iteration Vol=
     # fraction (mean density over DESIGN cells) into real material volume.
     design_free = ~obstacle_mask if solid_mask is None else (~obstacle_mask & ~solid_mask)
@@ -1256,21 +1274,50 @@ def run(cfg, out_dir):
     save_density_json(xPhys_raw, density_path, coord_info, threshold,
                       drop_islands)
 
+    # Everything from here on is OUTPUT, and the solve is already paid for.
+    # A failure in any of it must not cost the user the run: the mesh, the
+    # picture and the GIF are each written best-effort so that status.json
+    # still lands and Grasshopper still receives a result.
     stl_path = os.path.join(out_dir, "optimized_design.stl")
-    export_stl(xPhys, stl_path, threshold=threshold, coord_info=coord_info)
+    if xPhys.max() <= threshold:
+        # marching cubes raises when the iso level is outside the data range
+        log.error(
+            "iso_threshold %.3g is above the densest cell (%.3g), so no "
+            "surface exists and no mesh was written. Lower iso_threshold, or "
+            "raise volfrac / maxloop so the design crisps up. The density "
+            "field was saved, so the Result component's threshold slider can "
+            "still re-export this run." % (threshold, float(xPhys.max())))
+        stl_path = None
+    else:
+        export_stl(xPhys, stl_path, threshold=threshold, coord_info=coord_info)
 
     png_path = os.path.join(out_dir, "slices.png")
-    save_slice_visualization(xPhys, png_path)
+    try:
+        save_slice_visualization(xPhys, png_path)
+    except Exception:
+        log.exception("Slice picture failed - continuing")
+        png_path = None
 
     if save_gif and history and history["density_history"]:
         gif_path = os.path.join(out_dir, "iterations.gif")
-        if gif_style == "slices":
-            save_iteration_gif(history, gif_path, nelz, fps=gif_fps)
-        else:
-            save_isometric_gif(history, gif_path, disp_thres=threshold,
-                               fps=gif_fps, loads_mask=load_mask_3d,
-                               support_mask=support_mask_3d,
-                               void_mask=masks["void_mask"])
+        try:
+            if gif_style == "slices":
+                save_iteration_gif(history, gif_path, nelz, fps=gif_fps)
+            else:
+                save_isometric_gif(history, gif_path, disp_thres=threshold,
+                                   fps=gif_fps, loads_mask=load_mask_3d,
+                                   support_mask=support_mask_3d,
+                                   void_mask=masks["void_mask"])
+        except ImportError:
+            # install.sh lets the user decline imageio; without this guard a
+            # finished solve would be reported to Grasshopper as a failure.
+            log.error("GIF export needs the 'imageio' package, which is not "
+                      "installed - skipping the GIF. The solve itself "
+                      "finished; re-run install.sh to add imageio.")
+            save_gif = False
+        except Exception:
+            log.exception("GIF export failed - continuing without it")
+            save_gif = False
 
     # Write a status file so Grasshopper knows we're done
     status = {
@@ -1287,7 +1334,9 @@ def run(cfg, out_dir):
     with open(status_path, "w") as f:
         json.dump(status, f, indent=2)
     log.info(f"Status written: {status_path}")
-    print(f"DONE:{stl_path}")  # Grasshopper reads this line
+    # Grasshopper judges the outcome from status.json; this line is for the
+    # console log, so say plainly when the run produced no mesh.
+    print("DONE:%s" % (stl_path if stl_path else "(no mesh - see log)"))
 
 
 def main(config_path, preview_mode=False, reexport_threshold=None):

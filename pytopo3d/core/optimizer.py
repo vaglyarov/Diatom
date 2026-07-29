@@ -17,8 +17,12 @@ from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 import numpy as np
 import scipy.sparse as sp
-import matplotlib.pyplot as plt
 
+# NOTE: this module deliberately imports NO matplotlib. It used to pull in
+# pyplot and display_3D without using either, which dragged the plotting
+# stack (and whatever backend it picked) into every solve - including the
+# headless subprocess Grasshopper launches, where topo_runner._plt() is the
+# only thing that selects a safe backend, and it runs later.
 from pytopo3d.core.compliance import element_compliance
 from pytopo3d.utils.assembly import build_edof, build_force_vector, build_supports
 from pytopo3d.utils.filter import HAS_CUPY, apply_filter, build_filter
@@ -26,7 +30,6 @@ from pytopo3d.utils.logger import get_logger
 from pytopo3d.utils.oc_update import optimality_criteria_update
 from pytopo3d.utils.solver import get_solver
 from pytopo3d.utils.stiffness import lk_H8
-from pytopo3d.visualization.display import display_3D
 
 logger = get_logger(__name__)
 

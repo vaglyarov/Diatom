@@ -6,8 +6,15 @@ This module contains functions for displaying the 3D structure.
 
 from typing import Any, List, Optional, Union
 
-import matplotlib.colors as mcolors
-import matplotlib.pyplot as plt
+# Diatom runs this inside a subprocess launched from Rhino, with no display
+# and often no main thread to give a GUI backend. Select the non-interactive
+# backend BEFORE pyplot is imported - after that, the choice is already made.
+import matplotlib
+
+matplotlib.use("Agg")
+
+import matplotlib.colors as mcolors  # noqa: E402
+import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np
 from matplotlib.figure import Figure
 from matplotlib.patches import FancyArrowPatch
