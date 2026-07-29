@@ -363,6 +363,33 @@ def start_reexport(state, res, t):
     return None
 
 
+def abandon_reexport(state):
+    """Drop an in-flight re-export and its console handle.
+
+    Called when the wired result changes underneath us. Everything the
+    running process was going to produce belongs to the PREVIOUS result, so
+    it must not be left in the state: `rx_want` gets cleared along with the
+    rest of the caches, and poll_reexport would then format it with %.3g and
+    raise TypeError. The run folder is also reused between runs by default
+    (`run_name` is "gh_run"), so a re-export left running would drop its
+    reexport_meta.json into the new run's folder and be harvested as if it
+    belonged there.
+    """
+    proc = state.get("rx_proc")
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    if state.get("rx_console"):
+        try:
+            state["rx_console"].close()
+        except Exception:
+            pass
+    state["rx_proc"] = None
+    state["rx_console"] = None
+
+
 def poll_reexport(state, res, t):
     """Debounce the slider, run one re-export at a time, harvest results.
     Returns (mesh_or_None, note)."""
@@ -371,8 +398,13 @@ def poll_reexport(state, res, t):
     if state["rx_proc"] is not None:
         if state["rx_proc"].poll() is None:
             schedule_recheck(900)
-            return fallback, ("re-meshing at threshold %.3g..."
-                              % state["rx_want"])
+            # rx_want should always be set while a process is in flight;
+            # formatting None here used to raise TypeError and replace the
+            # result with a traceback, so it is not worth trusting.
+            want = state.get("rx_want")
+            if want is None:
+                return fallback, "re-meshing..."
+            return fallback, "re-meshing at threshold %.3g..." % want
         if state["rx_console"]:
             try:
                 state["rx_console"].close()
@@ -485,6 +517,9 @@ try:
         # density field + the run's own mesh
         sig = hash(str(globals().get("model")))
         if state.get("res_sig") != sig:
+            # Stop any re-export still running for the OLD result first - it
+            # owns rx_want, which the reset below clears.
+            abandon_reexport(state)
             state.update({
                 "res_sig": sig, "density": None, "run_mesh": None,
                 "load_err": None, "disp_key": None, "disp_geo": None,
