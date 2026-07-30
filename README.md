@@ -30,6 +30,8 @@ Before proceeding, please note that the author of Diatom comes from an architect
 4. **Try it:** open `examples/quickstart.3dm` in Rhino 8, type
    `Grasshopper`, drag the `Diatom.gh` file into the Grasshopper canvas, and follow the [quickstart guide](examples/quickstart-guide.md).
 
+Once that runs, `examples/canopy.3dm` is a second, larger example — a building canopy to grow your own support structure inside. It ships without a definition on purpose, so you either reuse the quickstart's or wire one up from the ribbon; see the [canopy notes](examples/canopy.md).
+
 ## How a Diatom definition flows
 
 ![How a Diatom definition is wired together](assets/diatom_definition_flow.png)
@@ -100,7 +102,7 @@ A handful of things are worth knowing before wiring your own definition:
 
   Where two regions overlap, their per-voxel shares **add**. Two curves crossing at a point, each carrying 1 unit, still apply 2 units in total — the crossing voxel simply carries the sum of the two per-voxel shares (so `1/n₁ + 1/n₂`, not 2). Overlap concentrates force; it never creates more of it. Note that the vectors add as vectors, so two regions pulling in opposite directions cancel where they meet.
 
-- **The numbers you feed it are dimensionless.** Geometry is read in your Rhino model units (`voxel_size` = 1 in a millimetre file means you get 1x1x1 mm cubes), but the physics underneath has no units: material stiffness is fixed at E = 1 on unit elements, so the force vectors on DiatomLoads aren't kN or N, they're just numbers, and the compliance figure DiatomData reports is in the same arbitrary scale. That's less limiting than it sounds, because minimum-compliance optimization under a volume constraint is scale-invariant in the load: multiplying every force by the same factor leaves the resulting shape unchanged (verified directly, up to the optimizer's own bisection tolerance) and only scales the compliance number itself. What actually shapes the result is the **ratio** between load regions and their directions, not their absolute size. Diatom was designed from the very beginning as a form-finding tool, not a structural check, so if you'd want to manufacture something the comes out of the Diatom, make sure to first run an FEA yourself to see if the structure will actually hold up!
+- **The numbers you feed it are dimensionless.** Geometry is read in your Rhino model units (`voxel_size` = 1 in a millimetre file means you get 1x1x1 mm cubes), but the physics underneath has no units: material stiffness is fixed at E = 1 on unit elements, so the force vectors on DiatomLoads aren't kN or N, they're just numbers, and the compliance figure DiatomData reports is in the same arbitrary scale. That's less limiting than it sounds, because minimum-compliance optimization under a volume constraint is scale-invariant in the load: multiplying every force by the same factor leaves the resulting shape unchanged (verified directly, up to the optimizer's own bisection tolerance) and only scales the compliance number itself. What actually shapes the result is the **ratio** between load regions and their directions, not their absolute size. Diatom was designed from the very beginning as a form-finding tool, not a structural check, so if you'd want to manufacture something that comes out of Diatom, make sure to first run an FEA yourself to see if the structure will actually hold up!
 
 - **GIF recording comes in two styles.** Wire a DiatomGIFExport component into the Configurator's `gif_export` input and every solve records an animated GIF into the run folder alongside the result. `style = isometric` draws the voxels themselves from a fixed three-quarter viewpoint, colour-coded by role (supports, loads, keep-empty regions) with the design shaded by density, so you watch material firm up over the iterations; `style = slices` gives three flat cross-sections through the domain's mid-planes instead (XY, XZ and YZ), which tends to read more clearly on long, thin or visually busy domains. Frequency and playback speed are both adjustable per run. Note this is rendered locally by matplotlib and is a separate thing from DiatomLivePreview, which draws the evolving mesh straight into your Rhino viewport at whatever camera angle you happen to be using.
 
@@ -134,13 +136,17 @@ Everything described so far is inherited essentially unmodified from PyTopo3D, a
 
 - **The Grasshopper integration itself**, which naturally has no equivalent in the original command-line PyTopo3D: geometry read straight from Brep/Mesh inputs and voxelized on the fly instead of pre-built as numpy arrays by hand, the whole solve running in a background subprocess so Rhino's UI never locks up mid-run, GIF export in two styles, and a run that survives closing Rhino entirely and reattaches to wherever it left off when the file is reopened.
 
+And one thing Diatom deliberately does **not** add: **Heaviside projection with beta continuation.** It is the standard way to drive a SIMP density field to genuinely binary black-and-white, and its absence is visible in the results. Plain SIMP densities stay a little grey exactly where members are about to separate, so branches that have clearly formed can end up joined by a thin membrane of low-but-not-zero density rather than by open void — greys that sit just above the export threshold and survive into the final mesh.
+
+That is left in on purpose. The more filters a design tool stacks up, and the closer it gets to handing back one clean, "correct" answer, the less there is to play with — and a half-resolved branching surface is very often a better thing to design *from* than the tidy truss the optimizer would have converged to. Diatom is a form-finding tool before it is anything else, so results like these are treated as part of what it produces rather than as something to be filtered away. If you do want the openings clear, you don't need projection for it: raising `penal` to around 3.5–4 dissolves the membrane and separates the branches properly. Both answers are legitimate, and running the same model at both is usually more informative than either alone.
+
 ## Uninstall
 
 ```
 bash uninstall.sh
 ```
 
-The uninstaller asks before removing each piece and doesn't deletes a conda installation that was already on your machine prior to installing Diatom.
+The uninstaller asks before removing each piece and doesn't delete a conda installation that was already on your machine prior to installing Diatom.
 
 ## Platform support
 
