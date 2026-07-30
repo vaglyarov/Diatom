@@ -114,6 +114,18 @@ def get_state():
     return st
 
 
+# Filtered densities never quite reach 0 or 1, so a threshold at either
+# extreme would select the whole grid or none of it. Clamped in ONE place so
+# the readout can report the threshold that was actually used - it used to
+# print the raw slider value while cutting the geometry at the clamped one.
+THRESHOLD_MIN, THRESHOLD_MAX = 0.02, 0.98
+
+
+def clamp_threshold(t):
+    """The usable threshold nearest to `t`."""
+    return min(max(t, THRESHOLD_MIN), THRESHOLD_MAX)
+
+
 # Each entry in rx_cache is a FULL result mesh, and the state dict lives in
 # sc.sticky for the whole Rhino session. Exploring a dozen thresholds on a
 # dense result would otherwise keep every one of those meshes alive until
@@ -488,7 +500,7 @@ def handle_display(state, res, mode, t):
     """What geometry should this component show right now?
     Returns (geometry_or_None, note_or_None)."""
     dens = state["density"]  # caller guarantees not None
-    t = min(max(t, 0.02), 0.98)
+    t = clamp_threshold(t)   # already clamped by the caller; kept as a guard
     if round(t, 4) != state.get("rx_failed_t"):
         state["rx_failed_t"] = None
 
@@ -574,23 +586,30 @@ try:
         mode = parse_mode(globals().get("mode"))
         t_raw = globals().get("threshold")
         try:
-            t = (float(t_raw) if t_raw is not None
-                 else float(res.get("iso_threshold", 0.5)))
+            asked = (float(t_raw) if t_raw is not None
+                     else float(res.get("iso_threshold", 0.5)))
         except Exception:
-            t = float(res.get("iso_threshold", 0.5))
+            asked = float(res.get("iso_threshold", 0.5))
+        # Report what the geometry is actually cut at, not what the slider
+        # says: at 0 or 1 those are different numbers.
+        t = clamp_threshold(asked)
+        clamped = ("" if t == asked
+                   else "  (%.3g requested; clamped to the usable range "
+                        "%.2g-%.2g)" % (asked, THRESHOLD_MIN, THRESHOLD_MAX))
 
         if state.get("density") is None:
             # no field to cut - fall back to the run mesh if we have it
             geometry = state.get("run_mesh")
             note = state.get("load_err") or "density field unavailable"
-            info = ("Display mode: %s | threshold: %.3g\n%s"
-                    % (mode, t, note))
+            info = ("Display mode: %s | threshold: %.3g%s\n%s"
+                    % (mode, t, clamped, note))
             if geometry is not None:
                 info += "\n(showing the run mesh; voxels/points/other "
                 info += "thresholds need the density field)"
         else:
             geometry, note = handle_display(state, res, mode, t)
-            lines = ["Display mode: %s | threshold: %.3g" % (mode, t)]
+            lines = ["Display mode: %s | threshold: %.3g%s"
+                     % (mode, t, clamped)]
             if note:
                 lines.append(note)
             info = "\n".join(lines)
