@@ -597,9 +597,22 @@ def preview(cfg, out_dir):
         centers, active, cap=20000
     )
 
+    # The preview is where voxel_size actually gets chosen, so this is the
+    # one moment the memory cost is still cheap to change.
+    forecast = memory_forecast(nele)
+    if forecast["fraction"] is not None and forecast["fraction"] >= 0.6:
+        warnings.append(
+            "this grid needs an estimated %.1f GB of the machine's %.1f GB "
+            "RAM%s - raise voxel_size if that is tight (halving voxel_size "
+            "costs ~8x the memory)"
+            % (forecast["peak_bytes"] / 1e9, forecast["ram_bytes"] / 1e9,
+               "; the run is likely to exhaust memory"
+               if forecast["fraction"] >= 1.0 else ""))
+
     report = {
         "status": "ok",
         "elapsed_seconds": round(time.time() - t0, 1),
+        "memory": forecast,
         "grid": [int(cfg["nelx"]), int(cfg["nely"]), int(cfg["nelz"])],
         "cell_size": [float(s) for s in steps],
         "voxel_size": cfg.get("voxel_size"),
@@ -962,6 +975,147 @@ def resolve_rmin(rmin_units, rmin_voxels, elem_size):
     return vox
 
 
+# ── memory forecast ────────────────────────────────────────────────────────
+#
+# Peak RSS scales with the ELEMENT COUNT, and voxel_size gives the user
+# enormous leverage over it: halving voxel_size multiplies elements by ~8, so
+# one slider drag can take a run from 1 GB to 8 GB. Nothing else in Diatom
+# bounds this, so forecast it and say so out loud.
+#
+# 40 KB/element is an empirical envelope, measured on the canopy model at
+# three resolutions (peak RSS sampled at 0.4 s, so these are lower bounds on
+# the true spikes):
+#     29,400 elements -> 0.99 GB   (36 KB/el)
+#     55,800 elements -> 2.64 GB   (50 KB/el)
+#    119,320 elements -> 3.30 GB   (28 KB/el)
+# It also matches what the assembly costs on paper: np.kron(stiff, KE) alone
+# is 576 doubles/element (4.6 KB), the COO index arrays another ~9 KB, plus
+# the CSR conversion and PyTorch's copy of K.
+#
+# This is a forecast, not a budget - it only ever WARNS. Blocking on it would
+# risk refusing a run that would have been fine.
+PEAK_BYTES_PER_ELEMENT = 40 * 1024
+
+
+def physical_ram_bytes():
+    """Total physical RAM in bytes, or None if it cannot be determined.
+
+    Stdlib only, on purpose: psutil is not a Diatom dependency, and adding
+    one means editing four package lists that already drift (see the
+    installer notes) and re-testing against a fresh conda env.
+    """
+    try:
+        return int(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
+    except (AttributeError, ValueError, OSError):
+        pass
+    try:                                    # Windows
+        import ctypes
+
+        class _MemStatus(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        st = _MemStatus()
+        st.dwLength = ctypes.sizeof(_MemStatus)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return int(st.ullTotalPhys)
+    except Exception:
+        pass
+    return None
+
+
+def memory_forecast(nele, save_gif=False, maxloop=0, gif_frequency=1):
+    """Forecast peak memory for a run. Returns a dict; never raises.
+
+    `gif` is the extra cost of GIF export, which keeps one full density
+    field per recorded frame in RAM for the whole run.
+    """
+    nele = int(nele)
+    peak = nele * PEAK_BYTES_PER_ELEMENT
+    gif = 0
+    if save_gif and maxloop:
+        frames = int(maxloop / max(1, int(gif_frequency))) + 1
+        gif = frames * nele * 8
+    total = peak + gif
+    ram = physical_ram_bytes()
+    return {
+        "elements": nele,
+        "peak_bytes": total,
+        "gif_bytes": gif,
+        "ram_bytes": ram,
+        "fraction": (float(total) / ram) if ram else None,
+    }
+
+
+def log_memory_forecast(fc):
+    """Log the forecast, escalating to a warning as it approaches RAM."""
+    gb = fc["peak_bytes"] / 1e9
+    extra = (" (%.2f GB of that is the GIF history)" % (fc["gif_bytes"] / 1e9)
+             if fc["gif_bytes"] > 5e7 else "")
+    if not fc["ram_bytes"]:
+        log.info("Estimated peak memory: ~%.1f GB%s" % (gb, extra))
+        return
+    ram_gb, frac = fc["ram_bytes"] / 1e9, fc["fraction"]
+    msg = ("Estimated peak memory ~%.1f GB of %.1f GB RAM (%.0f%%)%s"
+           % (gb, ram_gb, frac * 100, extra))
+    if frac >= 1.0:
+        log.warning(
+            "%s. THIS RUN IS LIKELY TO EXHAUST MEMORY and leave the machine "
+            "swapping. Raise voxel_size to continue - it is a cubic lever, so "
+            "even a 25%% increase cuts the grid roughly in half.%s"
+            % (msg, " Turning the GIF off also helps." if fc["gif_bytes"]
+               > 5e8 else ""))
+    elif frac >= 0.6:
+        log.warning("%s. That is a large share of this machine - close other "
+                    "applications, or raise voxel_size if it struggles." % msg)
+    else:
+        log.info("%s." % msg)
+
+
+# ── linear-solver budget ───────────────────────────────────────────────────
+#
+# Diatom's stiffness systems are badly conditioned BY CONSTRUCTION: void
+# elements carry Emin = 1e-9 while solid-mask elements carry E = 1, so the
+# stiffness diagonal spans about 1e9 and Jacobi-preconditioned CG needs a lot
+# of iterations. Measured on the canopy model (98x12x25 = 100,278 dof,
+# diagonal ratio 4.1e9): CG converges, but only after 5,008 iterations.
+#
+# The old flat 3,000-iteration cap therefore failed on an ordinary model, and
+# what happened next was far worse than slow. CG "failing" dropped the run
+# into a DIRECT sparse solve (spsolve) - minutes of SuperLU fill-in and
+# gigabytes of RAM, repeated on EVERY optimization iteration. With maxloop at
+# a few hundred that is a run which never visibly starts while memory climbs,
+# because Grasshopper only leaves its "voxelizing" message once iteration 1
+# lands. CG iterations, by contrast, cost about 2 ms here, so the budget below
+# is deliberately generous: finishing in 6,000 cheap iterations beats one
+# direct solve every time.
+def cg_maxiter(n):
+    """Conjugate-gradient iteration budget for an n-dof system.
+
+    Flat 20,000 across every grid Diatom realistically builds - that is 4x
+    the worst case measured above, and at roughly 2 ms per iteration it caps
+    a single solve at well under a minute even if it runs the budget out.
+    The cube-root term only takes over past ~1e6 dof, where CG needs more
+    iterations because the grid is linearly bigger, not because it is sicker.
+    """
+    return int(max(20_000, 200 * n ** (1.0 / 3.0)))
+
+
+# Above this size a direct sparse solve is not a safety net, it is a trap:
+# fill-in on a 3D grid makes it cost minutes and gigabytes per solve. The
+# benchmark in install_fast_solver() already measured spsolve at 40 s for
+# 52,920 dof, so keep the direct path for genuinely small systems only and
+# report a diagnosable error above it instead of thrashing.
+DIRECT_SOLVE_MAX_DOF = 30_000
+
+
 def install_fast_solver():
     """Patch the fastest available linear solver into pytopo3d.
 
@@ -990,12 +1144,26 @@ def install_fast_solver():
         diag = A.diagonal().copy()
         diag[diag == 0] = 1.0
         M = LinearOperator(A.shape, matvec=lambda x: x / diag)
-        x, info = cg(A, b, M=M, atol=1e-8, maxiter=3000)
-        if info != 0:
-            log.warning(f"CG did not converge (info={info}), falling back to spsolve")
+        n = A.shape[0]
+        x, info = cg(A, b, M=M, atol=1e-8, maxiter=cg_maxiter(n))
+        if info == 0:
+            return x
+        # Only small systems may be finished off directly - see the note on
+        # DIRECT_SOLVE_MAX_DOF. Anything larger has to fail loudly.
+        if n <= DIRECT_SOLVE_MAX_DOF:
+            log.warning("CG did not converge (info=%s) - finishing this "
+                        "%d-dof system with a direct solve." % (info, n))
             from scipy.sparse.linalg import spsolve
             return spsolve(A, b)
-        return x
+        raise RuntimeError(
+            "The stiffness system did not converge in %d conjugate-gradient "
+            "iterations (%d dof). That normally means the model is not "
+            "properly held: check that the supports are big enough to show "
+            "up in the voxel grid and that they actually restrain the "
+            "structure, and that the loaded material is connected to them. "
+            "Increasing voxel_size (a coarser grid) also makes the system "
+            "easier to solve." % (cg_maxiter(n), n)
+        )
 
     def _torch_cg_solver(A, b):
         import torch
@@ -1018,7 +1186,8 @@ def install_fast_solver():
         z = r / diag
         p = z.clone()
         rz = torch.dot(r, z)
-        for _ in range(3000):
+        budget = cg_maxiter(len(bb))
+        for _ in range(budget):
             Ap = torch.mv(K, p)
             alpha = rz / torch.dot(p, Ap)
             x += alpha * p
@@ -1029,8 +1198,10 @@ def install_fast_solver():
             rz_new = torch.dot(r, z)
             p = z + (rz_new / rz) * p
             rz = rz_new
-        log.warning("PyTorch CG did not converge in 3000 iterations - "
-                    "falling back to SciPy CG")
+        # SciPy's CG is not a repeat of this loop: it stops on SciPy's own
+        # looser rtol, so it can still finish a system this one gave up on.
+        log.warning("PyTorch CG did not converge in %d iterations - "
+                    "falling back to SciPy CG" % budget)
         return _scipy_cg_solver(A, b)
 
     # ORDER-SENSITIVE: torch must not be imported before numpy/scipy/trimesh.
@@ -1127,6 +1298,13 @@ def run(cfg, out_dir):
     design_free = ~obstacle_mask if solid_mask is None else (~obstacle_mask & ~solid_mask)
     n_forced_solid = 0 if solid_mask is None else int(solid_mask.sum())
     log.info(f"Design cells: {int(design_free.sum())} (solid {n_forced_solid})")
+
+    # Forecast before the first solve allocates anything, so a run that is
+    # going to exhaust the machine says so while the user can still stop it.
+    log_memory_forecast(memory_forecast(
+        int(np.prod(masks["grid_shape"])), save_gif=save_gif,
+        maxloop=maxloop, gif_frequency=gif_freq,
+    ))
 
     # ── load mask & force field ──────────────────────────────────────
     force_field = None
@@ -1346,8 +1524,19 @@ def main(config_path, preview_mode=False, reexport_threshold=None):
     out_dir = os.path.dirname(os.path.abspath(config_path))
     preview_mode = preview_mode or str(cfg.get("mode", "")) == "preview"
 
-    # ── add file handler so progress is visible via: tail -f topo_runner.log
-    log_path = os.path.join(out_dir, "topo_runner.log")
+    # ── log file, one per MODE ────────────────────────────────────────
+    # A re-export runs in the FINISHED RUN'S OWN folder, so while every mode
+    # opened "topo_runner.log" with mode="w", exporting a new threshold
+    # truncated the log of the very run it was exporting - taking the grid
+    # dimensions, the voxel counts and the entire iteration history with it.
+    # That is not just lost diagnostics: Grasshopper parses this file for
+    # progress and convergence, so a finished run's data output emptied too.
+    # Only a real run may own topo_runner.log; the other modes get their own.
+    # (Ordered to match the dispatch below - re-export wins over preview.)
+    log_name = ("reexport.log" if reexport_threshold is not None else
+                "preview.log" if preview_mode else
+                "topo_runner.log")
+    log_path = os.path.join(out_dir, log_name)
     file_handler = logging.FileHandler(log_path, mode="w")
     file_handler.setLevel(logging.INFO)
     file_handler.setFormatter(logging.Formatter(

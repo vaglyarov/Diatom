@@ -121,8 +121,20 @@ def _norm(s):
 
 
 def _get_src(comp):
-    box = clr.StrongBox[str]("")
-    return (box.Value or "") if comp.TryGetSource(box) else ""
+    # TryGetSource has an `out` parameter, and the two Rhino script hosts
+    # surface it differently: IronPython needs an explicit clr.StrongBox,
+    # while CPython (python3, which is what Rhino 8 runs) returns a plain
+    # (ok, source) tuple and REJECTS a StrongBox argument outright. Support
+    # both, or this builder dies on the host it is normally run from.
+    try:
+        got = comp.TryGetSource()
+    except TypeError:
+        box = clr.StrongBox[str]("")
+        return (box.Value or "") if comp.TryGetSource(box) else ""
+    if isinstance(got, tuple):
+        ok, src = got
+        return (src or "") if ok else ""
+    return ""
 
 
 def _sha(s):

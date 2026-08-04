@@ -1047,10 +1047,13 @@ def start_run(state, log, env, model, model_err, opts, opt_err):
     with open(config_path, "w") as f:
         json.dump(config, f, indent=2)
 
+    # Run folders get reused, so clear the previous run's leftovers - including
+    # reexport.log, or a new run's folder would still carry the OLD run's
+    # re-export log next to it.
     for stale in ("status.json", "topo_runner.log", "run_state.json",
                   "preview.stl", "preview_meta.json",
                   "density_field.json", "reexport.stl",
-                  "reexport_meta.json"):
+                  "reexport_meta.json", "reexport.log"):
         p = os.path.join(run_dir, stale)
         if os.path.exists(p):
             os.remove(p)
@@ -1113,6 +1116,16 @@ DESIGN_RE = re.compile(r"Design cells:\s*(\d+)\s*\(solid\s*(\d+)\)")
 # export threshold - the geometry's ACTUAL volume, which evolves, unlike
 # the constraint-held Vol= fraction
 SOLID_RE = re.compile(r"Iter\s+(\d+):\s+SolidCells=(\d+)")
+# Everything the runner logs before iteration 1 lands. Without this the
+# readout said "voxelizing meshes" for the whole start-up phase, so a slow
+# FIRST STIFFNESS SOLVE - which can take minutes on a badly conditioned
+# model - looked exactly like a hung voxelizer. Report the real stage.
+STAGE_RE = re.compile(
+    r"\]\s+(?:INFO|WARNING)\s+-\s+(?P<msg>"
+    r"Building .*grid|Voxelizing [^\n]*|Starting topology optimization"
+    r"|Linear solver: [^\n]*|.*CG did not converge[^\n]*"
+    r"|PyTorch CG did not converge[^\n]*)"
+)
 
 
 def scan_progress(state):
@@ -1147,6 +1160,10 @@ def scan_progress(state):
                         if d:
                             state["design_cells"] = int(d.group(1))
                             state["solid_cells"] = int(d.group(2))
+                            continue
+                    g = STAGE_RE.search(line)
+                    if g:
+                        state["stage"] = g.group("msg").strip().rstrip(".")
         except Exception:
             pass
     # cell volume from the run's OWN config, so the conversion still holds
@@ -1190,7 +1207,16 @@ def latest_progress(state):
     elapsed = time.time() - state["started"]
     clock = time.strftime("%M:%S", time.gmtime(elapsed))
     if not last:
-        return "starting up (voxelizing meshes...) | %s elapsed" % clock
+        # Name the stage the runner is actually in. "Starting topology
+        # optimization" with the clock running means the FIRST stiffness
+        # solve, which is the slow one on a poorly conditioned model - say
+        # so, rather than blaming the voxelizer for someone else's wait.
+        stage = state.get("stage")
+        if not stage:
+            return "starting up... | %s elapsed" % clock
+        if stage.startswith(("Starting topology", "Linear solver")):
+            stage = "first stiffness solve (the slowest one)"
+        return "starting up: %s | %s elapsed" % (stage, clock)
 
     it = int(last.group("it"))
     maxloop = int(state["maxloop"])

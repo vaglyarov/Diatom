@@ -569,6 +569,15 @@ def format_voxel_info(report):
            format(c["solid"], ",")),
         "Supports: %s cells" % format(c["support"], ","),
     ]
+    # Memory scales with the cell count, and voxel_size is a cubic lever on
+    # it - so show the cost here, where voxel_size is still being chosen.
+    mem = report.get("memory") or {}
+    if mem.get("peak_bytes"):
+        line = "Estimated peak memory: ~%.1f GB" % (mem["peak_bytes"] / 1e9)
+        if mem.get("ram_bytes"):
+            line += " of %.1f GB RAM (%.0f%%)" % (
+                mem["ram_bytes"] / 1e9, (mem.get("fraction") or 0) * 100)
+        lines.append(line)
     for i, ld in enumerate(c.get("loads", [])):
         f = ld["force"]
         mag = (f[0] ** 2 + f[1] ** 2 + f[2] ** 2) ** 0.5

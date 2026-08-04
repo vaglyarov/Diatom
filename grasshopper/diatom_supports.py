@@ -11,12 +11,21 @@
 # GEOMETRY TYPES: `geometry` takes points, curves, surfaces, meshes and
 # solids, mixed freely in one list. ONE item is ONE region, and the region
 # type follows the item's dimension:
-#   point / point cloud  -> 1 voxel per point
+#   point                -> 1 voxel
 #   curve / line         -> a 1-voxel-wide line
 #   surface / open brep  -> a 1-voxel-thick shell
 #   CLOSED brep or mesh  -> the whole enclosed volume
 # To anchor only the skin of a closed shape, feed its faces in separately.
 # Unlike loads, supports carry no magnitude, so regions simply union.
+#
+# POINT CLOUDS ARE NOT SUPPORTED - EXPLODE THEM FIRST.
+# Rhino 8's Python 3 script component cannot marshal a GH_PointCloud into
+# Python at all: the input conversion fails before any of this code runs and
+# Grasshopper reports an opaque type-conversion error with no output.
+# Verified on Rhino 8.34 for item, list AND tree access, and for both
+# GH-generated and document-referenced clouds. Explode the cloud into points
+# and feed those; supports carry no magnitude, so N points behave exactly
+# like the cloud would have.
 #
 # OUTPUTS:
 #   supports   str - connect to the Diatom Model `supports` input
@@ -51,7 +60,9 @@ INPUT_HINTS = {
                 "or solids, mixed freely. ONE item is ONE region: a point "
                 "fixes 1 voxel, a curve a 1-voxel line, a surface a 1-voxel "
                 "shell, a CLOSED solid its whole interior. Only the part "
-                "intersecting the design domain matters. Required.",
+                "intersecting the design domain matters. POINT CLOUDS ARE "
+                "NOT ACCEPTED - Rhino cannot pass one into a Python "
+                "component; explode the cloud into points first. Required.",
 }
 
 
@@ -98,7 +109,11 @@ def describe_input(x):
 # the geometry, so mixed lists just work - no mode switch to set:
 #
 #   Point / Point3d       -> "point"    exactly 1 grid cell
-#   PointCloud            -> "point"    ONE region holding all its points
+#   PointCloud            -> "point"    ONE region holding all its points,
+#                                       BUT Rhino never delivers one - see
+#                                       the header. Kept because the rule is
+#                                       right if a cloud ever does arrive
+#                                       (e.g. coerced from a Guid).
 #   Curve / Line          -> "curve"    a 1-cell-wide line
 #   Surface / open Brep   -> "surface"  a 1-cell-thick shell
 #   open Mesh             -> "surface"
@@ -241,6 +256,17 @@ def as_item_list(items):
     if isinstance(items, (list, tuple)):
         return list(items)
     if isinstance(items, str):
+        return [items]
+    # Some Rhino geometry is itself IEnumerable, and the generic expansion
+    # below would SHRED one such item into its parts. PointCloud enumerates
+    # PointCloudItems, which classify_geometry then skips one by one, leaving
+    # zero regions and a misleading "no support geometry" error. Polyline
+    # enumerates Point3ds, turning ONE anchored line into N separate anchor
+    # points. Geometry and goo are always ONE item; only genuine collections
+    # get expanded.
+    # (Polyline is listed separately - it is a Point3dList, not GeometryBase.)
+    if (isinstance(items, (rg.GeometryBase, rg.Polyline))
+            or hasattr(items, "Value")):
         return [items]
     # .NET collections from list-access inputs are iterable but are not
     # Python lists - expand them; single items fall through to a 1-list

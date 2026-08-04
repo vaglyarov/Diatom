@@ -16,11 +16,28 @@
 # GEOMETRY TYPES: `geometry` takes points, curves, surfaces, meshes and
 # solids, mixed freely in one list. ONE item is ONE region, and the region
 # type follows the item's dimension:
-#   point / point cloud  -> 1 voxel per point
+#   point                -> 1 voxel
 #   curve / line         -> a 1-voxel-wide line
 #   surface / open brep  -> a 1-voxel-thick shell
 #   CLOSED brep or mesh  -> the whole enclosed volume
 # To load only the skin of a closed shape, feed its faces in separately.
+#
+# POINT CLOUDS ARE NOT SUPPORTED - EXPLODE THEM FIRST.
+# Rhino 8's Python 3 script component cannot marshal a GH_PointCloud into
+# Python at all: the input conversion fails before any of this code runs, and
+# Grasshopper shows the opaque
+#     Parameter "geometry" type conversion failed from ... to object
+# with no output. Verified on Rhino 8.34 for item, list AND tree access, and
+# for both GH-generated and document-referenced clouds - there is no wiring
+# that gets a cloud through, and nothing this script can catch.
+# WORKAROUND: explode the cloud into points first (Grasshopper's "Explode"
+# on a point cloud, or Deconstruct Point Cloud -> P) and feed those.
+# NOTE THE FORCE DIFFERENCE: N exploded points are N regions, so each one
+# carries the FULL vector and the total becomes N x |v|. If the cloud is your
+# only load this changes nothing about the result - the optimum is invariant
+# to a uniform load scale (see ON MAGNITUDES below). If you are mixing it
+# with other load regions and want the cloud to behave as one region, divide
+# its vector by the point count.
 #
 # HOW MUCH FORCE ARRIVES: each region carries its FULL vector, spread evenly
 # over the voxels it covers. So a list of 20 points with |v| = 1 applies 20
@@ -71,8 +88,9 @@ INPUT_HINTS = {
     "geometry": "Load regions - points, curves, surfaces, meshes or solids, "
                 "mixed freely. ONE item is ONE region: a point loads 1 voxel, "
                 "a curve a 1-voxel line, a surface a 1-voxel shell, a CLOSED "
-                "solid its whole interior. A point cloud is one region "
-                "sharing its force across all its points. Required.",
+                "solid its whole interior. POINT CLOUDS ARE NOT ACCEPTED - "
+                "Rhino cannot pass one into a Python component; explode the "
+                "cloud into points first. Required.",
     "forces":   "One force vector per load region (vector LENGTH = "
                 "magnitude); a single vector applies to all regions. "
                 "Each region carries its FULL vector, so 20 separate points "
@@ -120,7 +138,11 @@ def describe_input(x):
 # the geometry, so mixed lists just work - no mode switch to set:
 #
 #   Point / Point3d       -> "point"    exactly 1 grid cell
-#   PointCloud            -> "point"    ONE region holding all its points
+#   PointCloud            -> "point"    ONE region holding all its points,
+#                                       BUT Rhino never delivers one - see
+#                                       the header. Kept because the rule is
+#                                       right if a cloud ever does arrive
+#                                       (e.g. coerced from a Guid).
 #   Curve / Line          -> "curve"    a 1-cell-wide line
 #   Surface / open Brep   -> "surface"  a 1-cell-thick shell
 #   open Mesh             -> "surface"
@@ -263,6 +285,17 @@ def as_item_list(items):
     if isinstance(items, (list, tuple)):
         return list(items)
     if isinstance(items, str):
+        return [items]
+    # Some Rhino geometry is itself IEnumerable, and the generic expansion
+    # below would SHRED one such item into its parts. PointCloud enumerates
+    # PointCloudItems, which classify_geometry then skips one by one, leaving
+    # zero regions and a misleading "no load geometry" error. Polyline is
+    # worse: it enumerates Point3ds, so ONE line load would silently become N
+    # point loads, each carrying the FULL vector. Geometry and goo are always
+    # ONE item; only genuine collections get expanded.
+    # (Polyline is listed separately - it is a Point3dList, not GeometryBase.)
+    if (isinstance(items, (rg.GeometryBase, rg.Polyline))
+            or hasattr(items, "Value")):
         return [items]
     # .NET collections from list-access inputs are iterable but are not
     # Python lists - expand them; single items fall through to a 1-list

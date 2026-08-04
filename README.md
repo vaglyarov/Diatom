@@ -1,10 +1,10 @@
 # Diatom: 3D SIMP Topology Optimization Framework for Python Integrated Into Rhino Grasshopper
 
-Before proceeding, please note that the author of Diatom comes from an architectural background and is NOT a programmer. Anthropic's Fable 5, Opus 4.8 and Opus 5 models were used throughout to carry out all the implementation work, so you are strongly encouraged to audit the code yourself before trusting it. Full credit goes to the authors of [PyTopo3D](https://github.com/jihoonkim888/PyTopo3D), Jihoon Kim and Namwoo Kang, without whom this project would not have been possible. If you are interested in how the underlying framework works, their paper on arXiv is well worth reading: [PyTopo3D: A Python Framework for 3D SIMP-based Topology Optimization](https://arxiv.org/abs/2504.05604).
+Before proceeding, please note that the author of Diatom comes from an architectural background and is NOT a programmer. This small project has been a way for the author to learn Python programming with the help of agentic AI models such as Anthropic's Fable 5, Opus 4.8 and Opus 5. The models carried out the implementation work, so you are strongly encouraged to audit the code yourself before trusting it. Full credit goes to the authors of [PyTopo3D](https://github.com/jihoonkim888/PyTopo3D), Jihoon Kim and Namwoo Kang, without whom this project would not have been possible. If you are interested in how the underlying framework works, their paper on arXiv is well worth reading: [PyTopo3D: A Python Framework for 3D SIMP-based Topology Optimization](https://arxiv.org/abs/2504.05604).
 
 ![Diatom optimizing a cantilever — material converging into a load-bearing truss](assets/hero.gif)
 
-*The quickstart example, solved: a cantilever at the classic 2:1 span-to-depth proportion (red = anchored, blue = loaded), settling over 256 iterations. It is set up to exercise every kind of load and support geometry Diatom accepts — two open surfaces holding the fixed end, a line load and a single-voxel point load — see the [quickstart guide](examples/quickstart-guide.md).*
+*An optimization run inside the [canopy example file](examples/canopy.3dm), deliberately capped at a `maxloop` of 30 iterations so the whole run fits in a short loop — 226 seconds on an M2 Pro with 16 GB of unified memory. The design domain holds 34,200 voxels in total. The final frame is the baked result coming straight out of Diatom, with no post-processing. The [canopy optimization diagram](assets/conditions.png) further down shows a **different, longer run** of the same model, at a finer resolution and with the iterations to settle properly.*
 
 ## Requirements
 
@@ -27,6 +27,14 @@ Before proceeding, please note that the author of Diatom comes from an architect
 
    `install.sh` never uses `sudo` and touches only the locations it prints, but do read through it first if you would rather be cautious.
 
+   **On Windows**, run `install.ps1` from PowerShell in the same folder instead:
+
+   ```
+   powershell -ExecutionPolicy Bypass -File install.ps1
+   ```
+
+   It does the same job, but be aware it has never been run on real hardware — see [Platform support](#platform-support).
+
 4. **Try it:** open `examples/quickstart.3dm` in Rhino 8, type
    `Grasshopper`, drag the `Diatom.gh` file into the Grasshopper canvas, and follow the [quickstart guide](examples/quickstart-guide.md).
 
@@ -39,26 +47,34 @@ Once that runs, `examples/canopy.3dm` is a second, larger example — a building
 ```
 DiatomDomain ──┐
 DiatomSupports ├─→ DiatomModel ──→ DiatomSolver ──→ DiatomResult
-DiatomLoads ───┘        ↑               ↑  ↑            + DiatomData
-                        │               │  └ DiatomConfigurator
-        DiatomEnvironment               │       ↑
-                                        │       ├ DiatomLivePreview
-                                        │       └ DiatomGIFExport
+DiatomLoads ───┘        ↑               ↑           + DiatomData
+                        │               └ DiatomConfigurator
+        DiatomEnvironment                       ↑
+                                                ├ DiatomLivePreview
+                                                └ DiatomGIFExport
 ```
 
-| Component              | What it does                                                                                                    |
-| ---------------------- | --------------------------------------------------------------------------------------------------------------- |
-| **DiatomDomain**       | The design volume — one closed Brep/Mesh of any shape, plus optional keep-empty and keep-solid regions          |
-| **DiatomSupports**     | Fixed/anchored regions — points, curves, surfaces or solids, mixed freely                                       |
-| **DiatomLoads**        | Load regions — points, curves, surfaces or solids, each with a force vector (length = magnitude)                 |
+| Component              | What it does                                                                                                                                  |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| **DiatomDomain**       | The design volume — one closed Brep/Mesh of any shape, plus optional keep-empty and keep-solid regions                                        |
+| **DiatomSupports**     | Fixed/anchored regions — points, curves, surfaces or solids, mixed freely                                                                     |
+| **DiatomLoads**        | Load regions — points, curves, surfaces or solids, each with a force vector (length = magnitude)                                              |
 | **DiatomModel**        | Sizes the grid in model units and shows a sample voxel; press its `voxelize` button to preview the voxel model and boundary-condition markers |
-| **DiatomConfigurator** | Solver settings: volume fraction, minimum member size, iterations, symmetry, baking…                            |
-| **DiatomEnvironment**  | Optional overrides for paths and the Python used by the solver (auto-detected normally)                         |
-| **DiatomSolver**       | Runs the optimization in an external process; cancel/reattach/reset                                             |
-| **DiatomResult**       | Displays the result — smooth mesh, voxels, or points, with a live density threshold                             |
-| **DiatomData**         | Convergence graphs and run statistics                                                                           |
-| **DiatomLivePreview**  | Draws the evolving design in the Rhino viewport during the solve                                                |
-| **DiatomGIFExport**    | Records the optimization as an animated GIF                                                                     |
+| **DiatomConfigurator** | Solver settings: volume fraction, minimum member size, iterations, symmetry, baking…                                                          |
+| **DiatomEnvironment**  | Optional overrides for paths and the Python used by the solver (auto-detected normally)                                                       |
+| **DiatomSolver**       | Runs the optimization in an external process; cancel/reattach/reset                                                                           |
+| **DiatomResult**       | Displays the result — smooth mesh, voxels, or points, with a live density threshold                                                           |
+| **DiatomData**         | Convergence graphs and run statistics                                                                                                         |
+| **DiatomLivePreview**  | Draws the evolving design in the Rhino viewport during the solve                                                                              |
+| **DiatomGIFExport**    | Records the optimization as an animated GIF                                                                                                   |
+
+## Gallery
+
+![A grid of eight structures generated with Diatom, rendered in Blender](assets/gallery.png)
+*A collection of geometries generated using Diatom inside of Rhino Grasshopper. All optimized geometries were first converted to SubD using the `Quadremesh` command to smoothen them out. Then follows another `Mesh` command to turn the geometry back to triangulated mesh. The results were rendered in Blender using Cycles.*
+
+![Canopy optimization diagram](assets/conditions.png)
+*The domain, boundary conditions and DiatomConfigurator settings behind a second, fuller solve of the [canopy example file](examples/canopy.3dm), shown with the geometry that came out of it. This is a finer grid than the animation at the top of the page, and it was given 256 iterations to settle rather than being cut off at 30. Note that `VOXEL_COUNT` here counts the voxels making up the **resulting geometry**, not the whole design domain — so it is not comparable to the 34,200-voxel domain figure quoted for the animation.*
 
 ## Basic Usage
 
@@ -105,6 +121,8 @@ A handful of things are worth knowing before wiring your own definition:
 - **The numbers you feed it are dimensionless.** Geometry is read in your Rhino model units (`voxel_size` = 1 in a millimetre file means you get 1x1x1 mm cubes), but the physics underneath has no units: material stiffness is fixed at E = 1 on unit elements, so the force vectors on DiatomLoads aren't kN or N, they're just numbers, and the compliance figure DiatomData reports is in the same arbitrary scale. That's less limiting than it sounds, because minimum-compliance optimization under a volume constraint is scale-invariant in the load: multiplying every force by the same factor leaves the resulting shape unchanged (verified directly, up to the optimizer's own bisection tolerance) and only scales the compliance number itself. What actually shapes the result is the **ratio** between load regions and their directions, not their absolute size. Diatom was designed from the very beginning as a form-finding tool, not a structural check, so if you'd want to manufacture something that comes out of Diatom, make sure to first run an FEA yourself to see if the structure will actually hold up!
 
 - **GIF recording comes in two styles.** Wire a DiatomGIFExport component into the Configurator's `gif_export` input and every solve records an animated GIF into the run folder alongside the result. `style = isometric` draws the voxels themselves from a fixed three-quarter viewpoint, colour-coded by role (supports, loads, keep-empty regions) with the design shaded by density, so you watch material firm up over the iterations; `style = slices` gives three flat cross-sections through the domain's mid-planes instead (XY, XZ and YZ), which tends to read more clearly on long, thin or visually busy domains. Frequency and playback speed are both adjustable per run. Note this is rendered locally by matplotlib and is a separate thing from DiatomLivePreview, which draws the evolving mesh straight into your Rhino viewport at whatever camera angle you happen to be using.
+![An example of a GIF Export using the `DiatomGIFExport` component](assets/gif_export.gif)
+*A GIF export of the quickstart example, solved: a cantilever at the classic 2:1 span-to-depth proportion (red = anchored, blue = loaded), settling over 256 iterations. It is set up to exercise every kind of load and support geometry Diatom accepts – two open surfaces holding the fixed end, a line load and a single-voxel point load. See the [quickstart guide](examples/quickstart-guide.md).*
 
 - **The Python side is a fairly small stack.** numpy and scipy do the real work - finite-element assembly, the sparse linear solve, density filtering and the optimality-criteria update; scikit-image runs marching cubes to turn the finished density field into an actual mesh; trimesh (leaning on rtree for its containment queries and networkx for mesh repair) is what reads your Rhino geometry and voxelizes it, and later cleans up the exported result; matplotlib, with pillow behind it, renders the slice views and GIF frames, and imageio encodes the GIF itself. PyTorch has also been used, albeit in a different way from what you might expect. It isn't doing anything related to machine learning, it's there purely because its sparse tensor operations give Diatom a fast conjugate-gradient linear solver on Apple Silicon, which is covered in more detail below. A couple of packages in the environment file (pandas among them) are only reached by PyTopo3D's original command-line entry points, not by anything Grasshopper drives; they are installed because the upstream package imports them, not because Diatom needs them.
 
@@ -136,9 +154,9 @@ Everything described so far is inherited essentially unmodified from PyTopo3D, a
 
 - **The Grasshopper integration itself**, which naturally has no equivalent in the original command-line PyTopo3D: geometry read straight from Brep/Mesh inputs and voxelized on the fly instead of pre-built as numpy arrays by hand, the whole solve running in a background subprocess so Rhino's UI never locks up mid-run, GIF export in two styles, and a run that survives closing Rhino entirely and reattaches to wherever it left off when the file is reopened.
 
-And one thing Diatom deliberately does **not** add: **Heaviside projection with beta continuation.** It is the standard way to drive a SIMP density field to genuinely binary black-and-white, and its absence is visible in the results. Plain SIMP densities stay a little grey exactly where members are about to separate, so branches that have clearly formed can end up joined by a thin membrane of low-but-not-zero density rather than by open void — greys that sit just above the export threshold and survive into the final mesh.
+And one thing Diatom deliberately does **not** add: **Heaviside projection with β continuation.** It is the standard way to drive a SIMP density field to genuinely binary black-and-white, and its absence is visible in the results. Plain SIMP densities stay a little grey exactly where members are about to separate, so branches that have clearly formed can end up joined by a thin membrane of near-zero density rather than by open void. These are greys that sit just above the export threshold and survive into the final mesh.
 
-That is left in on purpose. The more filters a design tool stacks up, and the closer it gets to handing back one clean, "correct" answer, the less there is to play with — and a half-resolved branching surface is very often a better thing to design *from* than the tidy truss the optimizer would have converged to. Diatom is a form-finding tool before it is anything else, so results like these are treated as part of what it produces rather than as something to be filtered away. If you do want the openings clear, you don't need projection for it: raising `penal` to around 3.5–4 dissolves the membrane and separates the branches properly. Both answers are legitimate, and running the same model at both is usually more informative than either alone.
+That is left in on purpose. The more filters a design tool stacks up, the closer it gets to handing back a single clean, "correct" answer — and the less of the search it lets you see. Diatom is a form-finding tool before it is anything else, so results like these are treated as part of what it produces rather than as something to be filtered away. If you do want the openings clear, you don't need projection for it: raising `penal` to around 3.5–4 dissolves the membrane and separates the branches properly. Both answers are legitimate, and running the same model at both is usually more informative than either alone.
 
 ## Uninstall
 
