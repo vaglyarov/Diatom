@@ -195,7 +195,11 @@ else
     # machine could have pre-created or symlinked somewhere else.
     DL_DIR="$(mktemp -d)" || fail "Could not create a temporary directory."
     DL_FILE="$DL_DIR/miniforge_installer.sh"
-    note "Downloading Miniforge $MINIFORGE_VERSION…"
+    # Braces are load-bearing: bash 3.2 (which is what /bin/bash is on macOS)
+    # in a UTF-8 locale swallows the following multi-byte "…" into the variable
+    # name, then `set -u` aborts on the resulting unbound name. Never write an
+    # unbraced $VAR immediately before a non-ASCII character in this file.
+    note "Downloading Miniforge ${MINIFORGE_VERSION}…"
     curl -fL "$URL" -o "$DL_FILE" || { rm -rf "$DL_DIR"; fail "Miniforge download failed — check your internet connection."; }
 
     note "Verifying the download…"
